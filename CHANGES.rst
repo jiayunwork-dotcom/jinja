@@ -1,5 +1,18 @@
 .. currentmodule:: jinja2
 
+Unreleased
+----------
+
+-   Add ``releases_enabled`` on :class:`Environment`. When enabled,
+    templates must be published as a versioned snapshot with
+    :meth:`Environment.publish`. Every template in the manifest is read,
+    digest verified, and compiled before the release is activated, and
+    templates stay bound to the release they were obtained from.
+    ``include``, ``extends`` and ``import`` resolve against the release
+    manifest. Template object and bytecode caches remain in use, with
+    bytecode entries scoped per environment and release.
+
+
 Version 3.1.6
 -------------
 

@@ -13,6 +13,11 @@ from .exceptions import SafeTemplatePosition as SafeTemplatePosition
 from .exceptions import TemplateAssertionError as TemplateAssertionError
 from .exceptions import TemplateError as TemplateError
 from .exceptions import TemplateNotFound as TemplateNotFound
+from .exceptions import TemplateReleaseError as TemplateReleaseError
+from .exceptions import TemplateReleaseManifestError as TemplateReleaseManifestError
+from .exceptions import TemplateReleaseMismatchError as TemplateReleaseMismatchError
+from .exceptions import TemplateReleaseNotEnabledError as TemplateReleaseNotEnabledError
+from .exceptions import TemplateReleaseVersionError as TemplateReleaseVersionError
 from .exceptions import TemplateRuntimeError as TemplateRuntimeError
 from .exceptions import TemplatesNotFound as TemplatesNotFound
 from .exceptions import TemplateSyntaxError as TemplateSyntaxError
@@ -25,6 +30,7 @@ from .loaders import FunctionLoader as FunctionLoader
 from .loaders import ModuleLoader as ModuleLoader
 from .loaders import PackageLoader as PackageLoader
 from .loaders import PrefixLoader as PrefixLoader
+from .release import TemplateRelease as TemplateRelease
 from .runtime import ChainableUndefined as ChainableUndefined
 from .runtime import DebugUndefined as DebugUndefined
 from .runtime import make_logging_undefined as make_logging_undefined

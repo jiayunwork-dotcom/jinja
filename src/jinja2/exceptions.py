@@ -202,3 +202,27 @@ class FilterArgumentError(TemplateRuntimeError):
     """This error is raised if a filter was called with inappropriate
     arguments
     """
+
+
+class TemplateReleaseError(TemplateError):
+    """Base class for errors raised by the template release API."""
+
+
+class TemplateReleaseVersionError(TemplateReleaseError, ValueError):
+    """Raised for an invalid or already used release version."""
+
+
+class TemplateReleaseManifestError(TemplateReleaseError, ValueError):
+    """Raised when a release manifest is invalid or a source does not
+    match its manifest digest.
+    """
+
+
+class TemplateReleaseNotEnabledError(TemplateReleaseError, RuntimeError):
+    """Raised when publishing is attempted without enabling releases."""
+
+
+class TemplateReleaseMismatchError(TemplateReleaseError, ValueError):
+    """Raised when a compiled :class:`~jinja2.Template` from an older
+    release is used in the active release.
+    """

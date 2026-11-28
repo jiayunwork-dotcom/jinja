@@ -113,6 +113,93 @@ The repository includes a short terminal example in
 ``examples/safe_error_reporting_demo.py``.
 
 
+Versioned Template Releases
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Set ``releases_enabled=True`` to require templates to come from an
+explicitly published release. This lets you verify a whole template set
+before it goes live without affecting renders that are already in
+progress. When disabled, the environment loads and renders templates from
+the loader exactly as before.
+
+.. code-block:: python
+
+    from hashlib import sha256
+
+    env = Environment(loader=loader, releases_enabled=True)
+
+    manifest = {
+        name: sha256(loader.get_source(env, name)[0].encode("utf-8")).hexdigest()
+        for name in ["page.html", "base.html", "macros.html"]
+    }
+
+    release = env.publish("2026-11-28.1", manifest)
+    template = env.get_template("page.html")
+
+Each release takes a non-empty version and a complete manifest mapping
+every template name to the hex encoded SHA-256 digest of the source text
+returned by the loader, encoded as UTF-8. All sources must be readable,
+match their digest, and compile with the environment's current
+configuration before the release is enabled. If any step fails, the active
+release and every template that is currently discoverable stay exactly as
+they were, and the version remains available for a retry. A version that
+was successfully used cannot be used again. Before the first successful
+publish, looking up a template by name raises
+:exc:`~jinja2.TemplateNotFound`.
+
+Templates returned by :meth:`~Environment.get_template` or
+:meth:`~Environment.select_template` are bound to the release that was
+active when they were obtained. If the underlying loader's files are later
+overwritten or removed, those objects still render their snapshot.
+``include``, ``extends`` and ``import`` resolve names against that
+release's manifest only, while candidate selection and ``ignore missing``
+still follow Jinja's normal rules. Passing an already compiled
+:class:`~jinja2.Template` that came from a different release raises
+:exc:`~jinja2.TemplateReleaseMismatchError`.
+
+A streaming render that pauses and resumes keeps using the release it
+started with. Publishers are serialized with lookups: concurrent results
+are equivalent to running the publishes and lookups in some sequential
+order.
+
+The template object cache and configured bytecode cache are still used.
+Bytecode entries are scoped by environment and release, so entries are
+only reused by the environment and release that wrote them, even when
+multiple environments share the same cache backend.
+
+.. code-block:: python
+
+    # Old-style rendering, unaffected by the release API.
+    plain_env = Environment(loader=loader)
+    plain_env.get_template("page.html")
+
+.. autoclass:: TemplateRelease
+
+    .. attribute:: version
+
+        The version passed to :meth:`Environment.publish`.
+
+    .. attribute:: manifest
+
+        A read-only mapping of template name to the verified SHA-256
+        digest.
+
+    .. attribute:: templates
+
+        The sorted tuple of template names in the release.
+
+    .. attribute:: environment
+
+        The release's private environment view. Templates obtained from
+        it are bound to this release.
+
+.. autoexception:: TemplateReleaseError
+.. autoexception:: TemplateReleaseVersionError
+.. autoexception:: TemplateReleaseManifestError
+.. autoexception:: TemplateReleaseNotEnabledError
+.. autoexception:: TemplateReleaseMismatchError
+
+
 High Level API
 --------------
 
@@ -124,7 +211,8 @@ useful if you want to dig deeper into Jinja or :ref:`develop extensions
 .. autoclass:: Environment([options])
     :members: from_string, get_template, select_template,
               get_or_select_template, join_path, extend, compile_expression,
-              compile_templates, list_templates, add_extension
+              compile_templates, list_templates, add_extension, publish,
+              active_release, used_release_versions
 
     .. attribute:: shared
 

@@ -11,8 +11,10 @@ from collections import ChainMap
 from functools import lru_cache
 from functools import partial
 from functools import reduce
+from threading import Lock
 from types import CodeType
 from types import TracebackType
+from uuid import uuid4
 
 from markupsafe import Markup
 
@@ -38,6 +40,7 @@ from .defaults import VARIABLE_START_STRING
 from .exceptions import SafeTemplateError
 from .exceptions import SafeTemplatePosition
 from .exceptions import TemplateNotFound
+from .exceptions import TemplateReleaseMismatchError
 from .exceptions import TemplateRuntimeError
 from .exceptions import TemplatesNotFound
 from .exceptions import TemplateSyntaxError
@@ -64,6 +67,7 @@ if t.TYPE_CHECKING:
     from .bccache import BytecodeCache
     from .ext import Extension
     from .loaders import BaseLoader
+    from .release import TemplateRelease
 
 _env_bound = t.TypeVar("_env_bound", bound="Environment")
 
@@ -285,6 +289,13 @@ class Environment:
         `safe_anonymous_template_name`
             Name reported for unregistered or in-memory templates when
             safe error reporting is enabled.
+
+        `releases_enabled`
+            If set to true, templates must be obtained from a published
+            release. See :meth:`publish`. By default templates are loaded
+            and rendered directly from the loader as before.
+
+            .. versionadded:: 3.2
     """
 
     #: if this environment is sandboxed.  Modifying this variable won't make
@@ -342,6 +353,7 @@ class Environment:
         safe_error_reporting: bool = False,
         safe_template_names: t.Optional[t.Mapping[str, str]] = None,
         safe_anonymous_template_name: str = "<anonymous template>",
+        releases_enabled: bool = False,
     ):
         # !!Important notice!!
         #   The constructor accepts quite a few arguments that should be
@@ -395,7 +407,27 @@ class Environment:
         self.safe_error_reporting = safe_error_reporting
         self.safe_template_names = dict(safe_template_names or {})
         self.safe_anonymous_template_name = safe_anonymous_template_name
+
+        # Release publishing is opt-in.  These attributes are shared with
+        # overlays so that a release view sees the same active release.
+        self.releases_enabled = releases_enabled
+        self._release_lock = Lock()
+        self._release_token = uuid4().hex
+        self._used_release_versions: t.Set[str] = set()
+        self._active_release: t.Optional[TemplateRelease] = None
+        self._release: t.Optional[TemplateRelease] = None
+
         _environment_config_check(self)
+
+    def __getstate__(self) -> t.Dict[str, t.Any]:
+        state = self.__dict__.copy()
+        # Locks cannot be pickled. A restored environment gets a fresh one.
+        state.pop("_release_lock", None)
+        return state
+
+    def __setstate__(self, state: t.Dict[str, t.Any]) -> None:
+        self.__dict__.update(state)
+        self._release_lock = Lock()
 
     def add_extension(self, extension: t.Union[str, t.Type["Extension"]]) -> None:
         """Adds an extension after the environment was created.
@@ -440,6 +472,7 @@ class Environment:
         safe_error_reporting: bool = missing,
         safe_template_names: t.Optional[t.Mapping[str, str]] = missing,
         safe_anonymous_template_name: str = missing,
+        releases_enabled: bool = missing,
     ) -> "te.Self":
         """Create a new overlay environment that shares all the data with the
         current environment except for cache and the overridden attributes.
@@ -493,6 +526,9 @@ class Environment:
 
         if safe_anonymous_template_name is not missing:
             rv.safe_anonymous_template_name = safe_anonymous_template_name
+
+        if releases_enabled is not missing:
+            rv.releases_enabled = releases_enabled
 
         return _environment_config_check(rv)
 
@@ -1083,6 +1119,17 @@ class Environment:
     def _load_template(
         self, name: str, globals: t.Optional[t.MutableMapping[str, t.Any]]
     ) -> "Template":
+        if self.releases_enabled:
+            # Resolve the active release once.  A publish that happens
+            # while this lookup is in flight cannot change which release
+            # this call uses.
+            release = self._active_release
+
+            if release is None:
+                raise TemplateNotFound(name)
+
+            return release.environment._load_template(name, globals)
+
         if self.loader is None:
             raise TypeError("no loader for this environment specified")
         cache_key = (weakref.ref(self.loader), name)
@@ -1103,6 +1150,96 @@ class Environment:
         if self.cache is not None:
             self.cache[cache_key] = template
         return template
+
+    def _lookup_release(self) -> t.Optional["TemplateRelease"]:
+        """The release that lookups on this environment are bound to."""
+        if self.releases_enabled:
+            return self._active_release
+
+        # A release view is an overlay carrying its own release.
+        return self._release
+
+    def _uses_releases(self) -> bool:
+        """Whether named lookups on this environment go through a release."""
+        return self.releases_enabled or self._release is not None
+
+    def _check_release_template(self, template: "Template") -> "Template":
+        """Reject compiled templates that do not belong to this release."""
+        release = self._lookup_release()
+
+        if release is None:
+            raise TemplateReleaseMismatchError(
+                "A compiled Template cannot be used before a release is"
+                " published."
+            )
+
+        if getattr(template, "_release", None) is not release:
+            raise TemplateReleaseMismatchError(
+                "A compiled Template from a different release cannot be"
+                " used in this release."
+            )
+
+        return template
+
+    def publish(
+        self,
+        version: str,
+        manifest: t.Mapping[str, str],
+    ) -> "TemplateRelease":
+        """Atomically validate and activate a new template release.
+
+        A release pins the source of every template in ``manifest`` so
+        that all templates obtained from it render that exact snapshot,
+        even if the underlying loader changes or a newer release is
+        published later.
+
+        :param version: A non-empty version string. A version may only be
+            published once per environment.
+        :param manifest: Maps every template name to the hex encoded
+            SHA-256 digest of the UTF-8 source text returned by the
+            loader.
+
+        Every template is read, its digest is verified against the
+        manifest, and it is compiled with the environment's current
+        configuration. If any step fails, the active release and the
+        templates that were already resolvable stay unchanged, and the
+        version is not consumed. On success the new release becomes
+        active; templates obtained later use it, while templates already
+        obtained keep their previous release.
+
+        Requires ``releases_enabled=True`` on the environment.
+
+        .. versionadded:: 3.2
+        """
+        from .release import publish as _publish
+
+        return _publish(self, version, manifest)
+
+    @property
+    def active_release(self) -> "TemplateRelease":
+        """The release that name lookups on this environment use.
+
+        On an environment with releases enabled this is the most recently
+        published release.  On a release's own environment view it is that
+        release.
+
+        .. versionadded:: 3.2
+        """
+        release = self._lookup_release()
+
+        if release is None:
+            raise RuntimeError("No template release has been published.")
+
+        return release
+
+    @property
+    def used_release_versions(self) -> t.FrozenSet[str]:
+        """The versions that were successfully published.
+
+        .. versionadded:: 3.2
+        """
+        with self._release_lock:
+            return frozenset(self._used_release_versions)
 
     @internalcode
     def get_template(
@@ -1140,6 +1277,8 @@ class Environment:
 
         try:
             if isinstance(name, Template):
+                if self._uses_releases():
+                    return self._check_release_template(name)
                 return name
             if parent is not None:
                 name = self.join_path(name, parent)
@@ -1208,6 +1347,8 @@ class Environment:
 
             for name in names:
                 if isinstance(name, Template):
+                    if self._uses_releases():
+                        return self._check_release_template(name)
                     return name
                 if parent is not None:
                     name = self.join_path(name, parent)
@@ -1253,6 +1394,8 @@ class Environment:
                 _safe_error_reporting=_safe_error_reporting,
             )
         elif isinstance(template_name_or_list, Template):
+            if self._uses_releases():
+                return self._check_release_template(template_name_or_list)
             return template_name_or_list
         return self.select_template(
             template_name_or_list,
@@ -1355,6 +1498,8 @@ class Template:
     _module: t.Optional["TemplateModule"]
     _debug_info: str
     _uptodate: t.Optional[t.Callable[[], bool]]
+    #: The release that produced this template, if any.
+    _release: t.Optional["TemplateRelease"] = None
 
     def __new__(
         cls,
