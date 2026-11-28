@@ -3,6 +3,7 @@ options.
 """
 
 import os
+import sys
 import typing
 import typing as t
 import weakref
@@ -11,6 +12,7 @@ from functools import lru_cache
 from functools import partial
 from functools import reduce
 from types import CodeType
+from types import TracebackType
 
 from markupsafe import Markup
 
@@ -33,6 +35,8 @@ from .defaults import NEWLINE_SEQUENCE
 from .defaults import TRIM_BLOCKS
 from .defaults import VARIABLE_END_STRING
 from .defaults import VARIABLE_START_STRING
+from .exceptions import SafeTemplateError
+from .exceptions import SafeTemplatePosition
 from .exceptions import TemplateNotFound
 from .exceptions import TemplateRuntimeError
 from .exceptions import TemplatesNotFound
@@ -121,6 +125,13 @@ def load_extensions(
         result[extension.identifier] = extension(environment)
 
     return result
+
+
+def _raise_safe_error(error: t.Optional[SafeTemplateError]) -> "te.NoReturn":
+    if error is None:  # pragma: no cover - defensive programming
+        raise RuntimeError("A template error was not reported.")
+
+    raise error
 
 
 def _environment_config_check(environment: _env_bound) -> _env_bound:
@@ -261,6 +272,19 @@ class Environment:
         `enable_async`
             If set to true this enables async template execution which
             allows using async functions and generators.
+
+        `safe_error_reporting`
+            If set to true, public template operations raise
+            :class:`SafeTemplateError` with redacted template positions
+            instead of the original exception.
+
+        `safe_template_names`
+            Maps template logical names to short, public identifiers used
+            by safe error reporting.
+
+        `safe_anonymous_template_name`
+            Name reported for unregistered or in-memory templates when
+            safe error reporting is enabled.
     """
 
     #: if this environment is sandboxed.  Modifying this variable won't make
@@ -315,6 +339,9 @@ class Environment:
         auto_reload: bool = True,
         bytecode_cache: t.Optional["BytecodeCache"] = None,
         enable_async: bool = False,
+        safe_error_reporting: bool = False,
+        safe_template_names: t.Optional[t.Mapping[str, str]] = None,
+        safe_anonymous_template_name: str = "<anonymous template>",
     ):
         # !!Important notice!!
         #   The constructor accepts quite a few arguments that should be
@@ -365,6 +392,9 @@ class Environment:
         self.extensions = load_extensions(self, extensions)
 
         self.is_async = enable_async
+        self.safe_error_reporting = safe_error_reporting
+        self.safe_template_names = dict(safe_template_names or {})
+        self.safe_anonymous_template_name = safe_anonymous_template_name
         _environment_config_check(self)
 
     def add_extension(self, extension: t.Union[str, t.Type["Extension"]]) -> None:
@@ -407,6 +437,9 @@ class Environment:
         auto_reload: bool = missing,
         bytecode_cache: t.Optional["BytecodeCache"] = missing,
         enable_async: bool = missing,
+        safe_error_reporting: bool = missing,
+        safe_template_names: t.Optional[t.Mapping[str, str]] = missing,
+        safe_anonymous_template_name: str = missing,
     ) -> "te.Self":
         """Create a new overlay environment that shares all the data with the
         current environment except for cache and the overridden attributes.
@@ -451,6 +484,15 @@ class Environment:
 
         if enable_async is not missing:
             rv.is_async = enable_async
+
+        if safe_error_reporting is not missing:
+            rv.safe_error_reporting = safe_error_reporting
+
+        if safe_template_names is not missing:
+            rv.safe_template_names = dict(safe_template_names)
+
+        if safe_anonymous_template_name is not missing:
+            rv.safe_anonymous_template_name = safe_anonymous_template_name
 
         return _environment_config_check(rv)
 
@@ -757,6 +799,8 @@ class Environment:
            `defer_init` parameter added.
         """
         source_hint = None
+        diagnostic: t.Optional[SafeTemplateError] = None
+        exc = None
         try:
             if isinstance(source, str):
                 source_hint = source
@@ -767,8 +811,19 @@ class Environment:
             if filename is None:
                 filename = "<template>"
             return self._compile(source, filename)
-        except TemplateSyntaxError:
-            self.handle_exception(source=source_hint)
+        except TemplateSyntaxError as exc:
+            if self.safe_error_reporting:
+                diagnostic = self._safe_diagnostic(
+                    exc, self._safe_traceback_positions(exc.__traceback__)
+                )
+            else:
+                self.handle_exception(source=source_hint)
+        finally:
+            exc = None
+            source_hint = None
+            filename = None
+
+        _raise_safe_error(diagnostic)
 
     def compile_expression(
         self, source: str, undefined_to_none: bool = True
@@ -933,6 +988,77 @@ class Environment:
 
         return names
 
+    def _safe_template_name(self, name: t.Optional[str]) -> str:
+        """Return the public identifier for a template logical name."""
+        if name is None:
+            return self.safe_anonymous_template_name
+
+        return self.safe_template_names.get(
+            name, self.safe_anonymous_template_name
+        )
+
+    def _safe_traceback_positions(
+        self, tb: t.Optional[TracebackType]
+    ) -> t.Tuple[SafeTemplatePosition, ...]:
+        positions = []
+
+        while tb is not None:
+            template = tb.tb_frame.f_globals.get("__jinja_template__")
+
+            if template is not None:
+                lineno = template.get_corresponding_lineno(tb.tb_lineno)
+                public_name = self._safe_template_name(template.name)
+                positions.append(SafeTemplatePosition(public_name, lineno))
+
+            tb = tb.tb_next
+
+        return tuple(positions)
+
+    def _safe_current_positions(self) -> t.Tuple[SafeTemplatePosition, ...]:
+        return self._safe_traceback_positions(sys.exc_info()[2])
+
+    def _safe_diagnostic(
+        self,
+        exc: BaseException,
+        positions: t.Optional[t.Sequence[SafeTemplatePosition]] = None,
+    ) -> SafeTemplateError:
+        """Build a redacted diagnostic without retaining ``exc``."""
+        if positions is None:
+            positions = self._safe_traceback_positions(exc.__traceback__)
+
+        if isinstance(exc, SafeTemplateError):
+            inner_positions = exc.positions
+
+            if positions and inner_positions and inner_positions[0] != positions[-1]:
+                positions = (*positions, *inner_positions)
+            elif inner_positions:
+                positions = inner_positions
+
+            return SafeTemplateError(exc.error_type, exc.args[0], positions)
+
+        if isinstance(exc, TemplateSyntaxError):
+            error_type = SafeTemplateError.SYNTAX
+            message = "A template syntax error occurred."
+        elif isinstance(exc, TemplateNotFound):
+            error_type = SafeTemplateError.NOT_FOUND
+            message = "A template was not found."
+        elif isinstance(exc, UndefinedError):
+            error_type = SafeTemplateError.UNDEFINED
+            message = "A template variable was undefined."
+        else:
+            error_type = SafeTemplateError.OTHER
+            message = "A template rendering error occurred."
+
+        if isinstance(exc, TemplateSyntaxError):
+            position = SafeTemplatePosition(
+                self._safe_template_name(exc.name), exc.lineno
+            )
+
+            if not positions or positions[-1] != position:
+                positions = (*positions, position)
+
+        return SafeTemplateError(error_type, message, positions)
+
     def handle_exception(self, source: t.Optional[str] = None) -> "te.NoReturn":
         """Exception handling helper.  This is used internally to either raise
         rewritten exceptions or return a rendered traceback for the template.
@@ -984,6 +1110,7 @@ class Environment:
         name: t.Union[str, "Template"],
         parent: t.Optional[str] = None,
         globals: t.Optional[t.MutableMapping[str, t.Any]] = None,
+        _safe_error_reporting: bool = True,
     ) -> "Template":
         """Load a template by name with :attr:`loader` and return a
         :class:`Template`. If the template does not exist a
@@ -1008,12 +1135,28 @@ class Environment:
             If ``name`` is a :class:`Template` object it is returned
             unchanged.
         """
-        if isinstance(name, Template):
-            return name
-        if parent is not None:
-            name = self.join_path(name, parent)
+        diagnostic: t.Optional[SafeTemplateError] = None
+        exc = None
 
-        return self._load_template(name, globals)
+        try:
+            if isinstance(name, Template):
+                return name
+            if parent is not None:
+                name = self.join_path(name, parent)
+
+            return self._load_template(name, globals)
+        except Exception as exc:
+            if self.safe_error_reporting and _safe_error_reporting:
+                diagnostic = self._safe_diagnostic(exc)
+            else:
+                raise
+        finally:
+            exc = None
+            name = None
+            parent = None
+            globals = None
+
+        _raise_safe_error(diagnostic)
 
     @internalcode
     def select_template(
@@ -1021,6 +1164,7 @@ class Environment:
         names: t.Iterable[t.Union[str, "Template"]],
         parent: t.Optional[str] = None,
         globals: t.Optional[t.MutableMapping[str, t.Any]] = None,
+        _safe_error_reporting: bool = True,
     ) -> "Template":
         """Like :meth:`get_template`, but tries loading multiple names.
         If none of the names can be loaded a :exc:`TemplatesNotFound`
@@ -1050,24 +1194,41 @@ class Environment:
 
         .. versionadded:: 2.3
         """
-        if isinstance(names, Undefined):
-            names._fail_with_undefined_error()
+        diagnostic: t.Optional[SafeTemplateError] = None
+        exc = None
 
-        if not names:
-            raise TemplatesNotFound(
-                message="Tried to select from an empty list of templates."
-            )
+        try:
+            if isinstance(names, Undefined):
+                names._fail_with_undefined_error()
 
-        for name in names:
-            if isinstance(name, Template):
-                return name
-            if parent is not None:
-                name = self.join_path(name, parent)
-            try:
-                return self._load_template(name, globals)
-            except (TemplateNotFound, UndefinedError):
-                pass
-        raise TemplatesNotFound(names)  # type: ignore
+            if not names:
+                raise TemplatesNotFound(
+                    message="Tried to select from an empty list of templates."
+                )
+
+            for name in names:
+                if isinstance(name, Template):
+                    return name
+                if parent is not None:
+                    name = self.join_path(name, parent)
+                try:
+                    return self._load_template(name, globals)
+                except (TemplateNotFound, UndefinedError):
+                    pass
+            raise TemplatesNotFound(names)  # type: ignore
+        except Exception as exc:
+            if self.safe_error_reporting and _safe_error_reporting:
+                diagnostic = self._safe_diagnostic(exc)
+            else:
+                raise
+        finally:
+            exc = None
+            name = None
+            names = ()
+            parent = None
+            globals = None
+
+        _raise_safe_error(diagnostic)
 
     @internalcode
     def get_or_select_template(
@@ -1077,6 +1238,7 @@ class Environment:
         ],
         parent: t.Optional[str] = None,
         globals: t.Optional[t.MutableMapping[str, t.Any]] = None,
+        _safe_error_reporting: bool = True,
     ) -> "Template":
         """Use :meth:`select_template` if an iterable of template names
         is given, or :meth:`get_template` if one name is given.
@@ -1084,10 +1246,20 @@ class Environment:
         .. versionadded:: 2.3
         """
         if isinstance(template_name_or_list, (str, Undefined)):
-            return self.get_template(template_name_or_list, parent, globals)
+            return self.get_template(
+                template_name_or_list,
+                parent,
+                globals,
+                _safe_error_reporting=_safe_error_reporting,
+            )
         elif isinstance(template_name_or_list, Template):
             return template_name_or_list
-        return self.select_template(template_name_or_list, parent, globals)
+        return self.select_template(
+            template_name_or_list,
+            parent,
+            globals,
+            _safe_error_reporting=_safe_error_reporting,
+        )
 
     def from_string(
         self,
@@ -1106,9 +1278,29 @@ class Environment:
         :param template_class: Return an instance of this
             :class:`Template` class.
         """
-        gs = self.make_globals(globals)
-        cls = template_class or self.template_class
-        return cls.from_code(self, self.compile(source), gs, None)
+        diagnostic: t.Optional[SafeTemplateError] = None
+        exc = None
+        gs = None
+        cls = None
+
+        try:
+            gs = self.make_globals(globals)
+            cls = template_class or self.template_class
+            return cls.from_code(self, self.compile(source), gs, None)
+        except Exception as exc:
+            if self.safe_error_reporting:
+                diagnostic = self._safe_diagnostic(exc)
+            else:
+                raise
+        finally:
+            exc = None
+            source = None
+            globals = None
+            template_class = None
+            gs = None
+            cls = None
+
+        _raise_safe_error(diagnostic)
 
     def make_globals(
         self, d: t.Optional[t.MutableMapping[str, t.Any]]
@@ -1285,14 +1477,33 @@ class Template:
         if self.environment.is_async:
             import asyncio
 
-            return asyncio.run(self.render_async(*args, **kwargs))
+            try:
+                return asyncio.run(self.render_async(*args, **kwargs))
+            finally:
+                args = ()
+                kwargs = {}
 
         ctx = self.new_context(dict(*args, **kwargs))
+        diagnostic: t.Optional[SafeTemplateError] = None
+        exc = None
 
         try:
             return self.environment.concat(self.root_render_func(ctx))  # type: ignore
-        except Exception:
-            self.environment.handle_exception()
+        except Exception as exc:
+            if self.environment.safe_error_reporting:
+                diagnostic = self.environment._safe_diagnostic(
+                    exc, self.environment._safe_current_positions()
+                )
+            else:
+                self.environment.handle_exception()
+        finally:
+            exc = None
+            ctx = None
+            args = ()
+            kwargs = {}
+
+        _raise_safe_error(diagnostic)
+
 
     async def render_async(self, *args: t.Any, **kwargs: t.Any) -> str:
         """This works similar to :meth:`render` but returns a coroutine
@@ -1309,13 +1520,28 @@ class Template:
             )
 
         ctx = self.new_context(dict(*args, **kwargs))
+        diagnostic: t.Optional[SafeTemplateError] = None
+        exc = None
 
         try:
             return self.environment.concat(  # type: ignore
                 [n async for n in self.root_render_func(ctx)]  # type: ignore
             )
-        except Exception:
-            return self.environment.handle_exception()
+        except Exception as exc:
+            if self.environment.safe_error_reporting:
+                diagnostic = self.environment._safe_diagnostic(
+                    exc, self.environment._safe_current_positions()
+                )
+            else:
+                return self.environment.handle_exception()
+        finally:
+            exc = None
+            ctx = None
+            args = ()
+            kwargs = {}
+
+        _raise_safe_error(diagnostic)
+
 
     def stream(self, *args: t.Any, **kwargs: t.Any) -> "TemplateStream":
         """Works exactly like :meth:`generate` but returns a
@@ -1337,15 +1563,34 @@ class Template:
             async def to_list() -> t.List[str]:
                 return [x async for x in self.generate_async(*args, **kwargs)]
 
-            yield from asyncio.run(to_list())
+            try:
+                yield from asyncio.run(to_list())
+            finally:
+                args = ()
+                kwargs = {}
             return
 
         ctx = self.new_context(dict(*args, **kwargs))
+        diagnostic: t.Optional[SafeTemplateError] = None
+        exc = None
 
         try:
             yield from self.root_render_func(ctx)
-        except Exception:
-            yield self.environment.handle_exception()
+        except Exception as exc:
+            if self.environment.safe_error_reporting:
+                diagnostic = self.environment._safe_diagnostic(
+                    exc, self.environment._safe_current_positions()
+                )
+            else:
+                yield self.environment.handle_exception()
+        finally:
+            exc = None
+            ctx = None
+            args = ()
+            kwargs = {}
+
+        if diagnostic is not None:
+            _raise_safe_error(diagnostic)
 
     async def generate_async(
         self, *args: t.Any, **kwargs: t.Any
@@ -1359,6 +1604,9 @@ class Template:
             )
 
         ctx = self.new_context(dict(*args, **kwargs))
+        diagnostic: t.Optional[SafeTemplateError] = None
+        exc = None
+        agen = None
 
         try:
             agen = self.root_render_func(ctx)
@@ -1369,8 +1617,23 @@ class Template:
                 # we can't use async with aclosing(...) because that's only
                 # in 3.10+
                 await agen.aclose()  # type: ignore
-        except Exception:
-            yield self.environment.handle_exception()
+        except Exception as exc:
+            if self.environment.safe_error_reporting:
+                diagnostic = self.environment._safe_diagnostic(
+                    exc, self.environment._safe_current_positions()
+                )
+            else:
+                yield self.environment.handle_exception()
+        finally:
+            exc = None
+            ctx = None
+            args = ()
+            kwargs = {}
+            agen = None
+
+        if diagnostic is not None:
+            _raise_safe_error(diagnostic)
+
 
     def new_context(
         self,

@@ -4,6 +4,44 @@ if t.TYPE_CHECKING:
     from .runtime import Undefined
 
 
+class SafeTemplatePosition(t.NamedTuple):
+    """A public, redacted location in a template."""
+
+    name: str
+    lineno: int
+
+
+class SafeTemplateError(Exception):
+    """An error reported without sensitive template or runtime data.
+
+    The :attr:`error_type` value identifies the broad failure category.
+    :attr:`positions` contains redacted template locations from the
+    outermost frame to the innermost.
+    """
+
+    SYNTAX = "syntax"
+    NOT_FOUND = "not_found"
+    UNDEFINED = "undefined"
+    OTHER = "other"
+
+    def __init__(
+        self,
+        error_type: str,
+        message: str,
+        positions: t.Sequence[SafeTemplatePosition] = (),
+    ) -> None:
+        super().__init__(message)
+        self.error_type = error_type
+        self.positions = list(positions)
+
+    @property
+    def message(self) -> str:
+        return self.args[0]
+
+    def __reduce__(self) -> t.Tuple[t.Any, ...]:
+        return self.__class__, (self.error_type, self.args[0], self.positions)
+
+
 class TemplateError(Exception):
     """Baseclass for all template errors."""
 

@@ -9,8 +9,12 @@ from . import nodes
 from .compiler import CodeGenerator
 from .compiler import Frame
 from .compiler import has_safe_repr
+from .environment import _raise_safe_error
 from .environment import Environment
 from .environment import Template
+
+if t.TYPE_CHECKING:
+    from .exceptions import SafeTemplateError
 
 
 def native_concat(values: t.Iterable[t.Any]) -> t.Optional[t.Any]:
@@ -103,13 +107,28 @@ class NativeTemplate(Template):
         Otherwise, the string is returned.
         """
         ctx = self.new_context(dict(*args, **kwargs))
+        diagnostic: t.Optional["SafeTemplateError"] = None
+        exc = None
 
         try:
             return self.environment_class.concat(  # type: ignore
                 self.root_render_func(ctx)
             )
-        except Exception:
-            return self.environment.handle_exception()
+        except Exception as exc:
+            if self.environment.safe_error_reporting:
+                diagnostic = self.environment._safe_diagnostic(
+                    exc, self.environment._safe_current_positions()
+                )
+            else:
+                self.environment.handle_exception()
+        finally:
+            exc = None
+            ctx = None
+            args = ()
+            kwargs = {}
+
+        if diagnostic is not None:
+            _raise_safe_error(diagnostic)
 
     async def render_async(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
         if not self.environment.is_async:
@@ -118,13 +137,28 @@ class NativeTemplate(Template):
             )
 
         ctx = self.new_context(dict(*args, **kwargs))
+        diagnostic: t.Optional["SafeTemplateError"] = None
+        exc = None
 
         try:
             return self.environment_class.concat(  # type: ignore
                 [n async for n in self.root_render_func(ctx)]  # type: ignore
             )
-        except Exception:
-            return self.environment.handle_exception()
+        except Exception as exc:
+            if self.environment.safe_error_reporting:
+                diagnostic = self.environment._safe_diagnostic(
+                    exc, self.environment._safe_current_positions()
+                )
+            else:
+                return self.environment.handle_exception()
+        finally:
+            exc = None
+            ctx = None
+            args = ()
+            kwargs = {}
+
+        if diagnostic is not None:
+            _raise_safe_error(diagnostic)
 
 
 NativeEnvironment.template_class = NativeTemplate

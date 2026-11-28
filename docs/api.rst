@@ -71,6 +71,48 @@ a lot easier to use it also enables template inheritance.
    configure autoescaping now instead of relying on the default.
 
 
+Safe Error Reporting
+~~~~~~~~~~~~~~~~~~~~
+
+Set ``safe_error_reporting`` to replace Jinja's normal exceptions with a
+:class:`~jinja2.SafeTemplateError`. The safe exception has a fixed, generic
+message and does not retain the original exception, its chain, template
+source, paths, or render data.
+
+Use ``safe_template_names`` to map each template's logical load name to a
+short identifier that is safe to show to the template author. Templates
+created with :meth:`Environment.from_string` and any unregistered load
+name use ``safe_anonymous_template_name`` instead.
+
+.. code-block:: python
+
+    env = Environment(
+        loader=loader,
+        safe_error_reporting=True,
+        safe_template_names={
+            "email/order.html": "ORDER_TEMPLATE",
+            "email/header.html": "HEADER_TEMPLATE",
+        },
+    )
+
+Each item in :attr:`SafeTemplateError.positions` is a
+:class:`~jinja2.SafeTemplatePosition` containing the public template name
+and a 1-based source line number. Positions are ordered from the outermost
+template frame to the innermost. An empty list means the failure has no
+template location. Missing templates still satisfy ``ignore missing``
+because that fallback is handled before the public exception is created.
+
+This mode applies to :meth:`Environment.get_template`,
+:meth:`Environment.from_string`, :meth:`Template.render`,
+:meth:`Template.render_async`, :meth:`Template.generate`, and
+:meth:`Template.generate_async`. Streaming methods retain their normal
+timing: chunks already produced remain available, and no further chunk is
+produced after the failure.
+
+The repository includes a short terminal example in
+``examples/safe_error_reporting_demo.py``.
+
+
 High Level API
 --------------
 
@@ -604,6 +646,29 @@ functions to a Jinja environment.
 
 Exceptions
 ----------
+
+.. autoexception:: jinja2.SafeTemplateError
+
+    .. attribute:: error_type
+
+        One of :attr:`SYNTAX`, :attr:`NOT_FOUND`, :attr:`UNDEFINED`, or
+        :attr:`OTHER`.
+
+    .. attribute:: positions
+
+        A list of :class:`~jinja2.SafeTemplatePosition` values, ordered
+        from the outermost template frame to the innermost.
+
+.. autoclass:: jinja2.SafeTemplatePosition
+
+    .. attribute:: name
+
+        The public short identifier for the template, or the configured
+        anonymous template name.
+
+    .. attribute:: lineno
+
+        The 1-based line number in the original template source.
 
 .. autoexception:: jinja2.TemplateError
 
