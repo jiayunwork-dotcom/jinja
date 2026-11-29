@@ -84,6 +84,18 @@ short identifier that is safe to show to the template author. Templates
 created with :meth:`Environment.from_string` and any unregistered load
 name use ``safe_anonymous_template_name`` instead.
 
+The lookup always uses the full logical name the environment was asked to
+load, the same name passed to :meth:`Environment.get_template`. A
+:class:`~jinja2.PrefixLoader` keeps every prefix, including nested loaders
+and their own delimiters, and a :class:`~jinja2.ChoiceLoader` uses the
+branch that actually provided the template. Registered names therefore
+stay distinct even when a prefix loader maps two full names, such as
+``"a/page.html"`` and ``"b/page.html"``, onto the same source. Templates
+packaged with :meth:`Environment.compile_templates` and later served by a
+:class:`~jinja2.ModuleLoader` report the same positions as the source
+loader, and each environment applies its own mapping even when it shares a
+cache or bytecode with another.
+
 .. code-block:: python
 
     env = Environment(
@@ -98,9 +110,14 @@ name use ``safe_anonymous_template_name`` instead.
 Each item in :attr:`SafeTemplateError.positions` is a
 :class:`~jinja2.SafeTemplatePosition` containing the public template name
 and a 1-based source line number. Positions are ordered from the outermost
-template frame to the innermost. An empty list means the failure has no
-template location. Missing templates still satisfy ``ignore missing``
-because that fallback is handled before the public exception is created.
+template frame to the innermost, and errors raised while following
+``include``, ``extends``, or ``import`` list each frame under its own full
+load name. Two positions that render the same public name and line are
+still kept apart when they come from different templates, while the same
+syntax error caught by several loader layers is recorded once. An empty
+list means the failure has no template location. Missing templates still
+satisfy ``ignore missing`` because that fallback is handled before the
+public exception is created.
 
 This mode applies to :meth:`Environment.get_template`,
 :meth:`Environment.from_string`, :meth:`Template.render`,

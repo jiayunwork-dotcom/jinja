@@ -8,6 +8,7 @@ import typing
 import typing as t
 import weakref
 from collections import ChainMap
+from contextvars import ContextVar
 from functools import lru_cache
 from functools import partial
 from functools import reduce
@@ -66,6 +67,27 @@ if t.TYPE_CHECKING:
     from .loaders import BaseLoader
 
 _env_bound = t.TypeVar("_env_bound", bound="Environment")
+
+
+class _SafePosition(t.NamedTuple):
+    """A public position paired with an internal identity key.
+
+    Two positions can render identically (same public name and line) while
+    still coming from different template frames.  The key lets diagnostics
+    keep them apart and avoids recording the same syntax error twice when it
+    passes through several loader layers.
+    """
+
+    position: SafeTemplatePosition
+    key: object
+
+
+#: The full logical name currently being loaded, if any.  Composite loaders
+#: compile templates under a stripped local name, so ``compile`` reads this
+#: to report the name the environment was actually asked for.
+_safe_load_name: "ContextVar[t.Optional[str]]" = ContextVar(
+    "_jinja2_safe_load_name", default=None
+)
 
 
 # for direct template usage we have up to ten living environments
@@ -988,18 +1010,57 @@ class Environment:
 
         return names
 
-    def _safe_template_name(self, name: t.Optional[str]) -> str:
-        """Return the public identifier for a template logical name."""
+    def _safe_template_name(self, template: "Template") -> str:
+        """Return the public identifier for a loaded template.
+
+        The lookup uses the full logical name the loader was asked for, so
+        a template reached through a prefix or choice loader keeps the
+        identity it was registered under.  Templates built without a loader
+        name stay anonymous.
+        """
+        return self._safe_name_for(self._safe_load_name_of(template))
+
+    def _safe_name_for(self, name: t.Optional[str]) -> str:
+        """Map a logical load name to its public identifier."""
         if name is None:
             return self.safe_anonymous_template_name
 
-        return self.safe_template_names.get(
-            name, self.safe_anonymous_template_name
-        )
+        return self.safe_template_names.get(name, self.safe_anonymous_template_name)
+
+    @staticmethod
+    def _safe_load_name_of(template: "Template") -> t.Optional[str]:
+        """Return the full logical name a template was loaded under.
+
+        Templates built directly without a loader have no recorded load
+        name and are reported as anonymous.
+        """
+        return getattr(template, "_load_name", None)
+
+    @staticmethod
+    def _safe_frame_key(frame: t.Any, lineno: int) -> object:
+        """Return the internal identity of a live template frame.
+
+        The frame object is unique per call, so two recursive invocations of
+        the same template stay distinct, while the very same frame captured
+        again at an enclosing loader layer is recognized as one position.
+        """
+        return (id(frame), lineno)
+
+    @staticmethod
+    def _safe_syntax_key(name: t.Optional[str], lineno: int) -> object:
+        """Return the internal identity of a compile-time syntax error.
+
+        No template frame exists yet, so the full logical name and line let
+        several loader layers recognize the same error.
+        """
+        if name is not None:
+            return ("syntax", name, lineno)
+
+        return object()
 
     def _safe_traceback_positions(
         self, tb: t.Optional[TracebackType]
-    ) -> t.Tuple[SafeTemplatePosition, ...]:
+    ) -> t.Tuple[_SafePosition, ...]:
         positions = []
 
         while tb is not None:
@@ -1007,34 +1068,85 @@ class Environment:
 
             if template is not None:
                 lineno = template.get_corresponding_lineno(tb.tb_lineno)
-                public_name = self._safe_template_name(template.name)
-                positions.append(SafeTemplatePosition(public_name, lineno))
+                position = SafeTemplatePosition(
+                    self._safe_template_name(template), lineno
+                )
+                key = self._safe_frame_key(tb.tb_frame, lineno)
+                positions.append(_SafePosition(position, key))
 
             tb = tb.tb_next
 
         return tuple(positions)
 
-    def _safe_current_positions(self) -> t.Tuple[SafeTemplatePosition, ...]:
+    def _safe_current_positions(self) -> t.Tuple[_SafePosition, ...]:
         return self._safe_traceback_positions(sys.exc_info()[2])
+
+    @staticmethod
+    def _safe_internal_positions(
+        positions: t.Sequence[t.Union[SafeTemplatePosition, _SafePosition]],
+    ) -> t.Tuple[_SafePosition, ...]:
+        internal = []
+
+        for item in positions:
+            if isinstance(item, _SafePosition):
+                internal.append(item)
+            else:
+                # A public position without an identity key can only be
+                # told apart from unrelated positions, never merged with a
+                # matching frame, so give it a unique key.
+                internal.append(_SafePosition(item, object()))
+
+        return tuple(internal)
+
+    @staticmethod
+    def _safe_merge_positions(
+        outer: t.Tuple[_SafePosition, ...],
+        inner: t.Tuple[_SafePosition, ...],
+    ) -> t.Tuple[_SafePosition, ...]:
+        """Join an outer trace with an already reported inner trace.
+
+        When the innermost outer position is the first inner position, the
+        inner trace already covers it.  A syntax error caught again by an
+        enclosing loader must not record its failing line twice, while two
+        genuinely different positions that merely look alike both survive.
+        """
+        if not outer:
+            return inner
+
+        if not inner:
+            return outer
+
+        if outer[-1].key == inner[0].key:
+            return (*outer[:-1], *inner)
+
+        return (*outer, *inner)
 
     def _safe_diagnostic(
         self,
         exc: BaseException,
-        positions: t.Optional[t.Sequence[SafeTemplatePosition]] = None,
+        positions: t.Optional[t.Sequence[_SafePosition]] = None,
     ) -> SafeTemplateError:
         """Build a redacted diagnostic without retaining ``exc``."""
         if positions is None:
             positions = self._safe_traceback_positions(exc.__traceback__)
+        else:
+            positions = self._safe_internal_positions(positions)
 
         if isinstance(exc, SafeTemplateError):
-            inner_positions = exc.positions
+            inner_positions = getattr(exc, "_safe_positions", None)
 
-            if positions and inner_positions and inner_positions[0] != positions[-1]:
-                positions = (*positions, *inner_positions)
-            elif inner_positions:
-                positions = inner_positions
+            if inner_positions is None:
+                inner_positions = self._safe_internal_positions(exc.positions)
 
-            return SafeTemplateError(exc.error_type, exc.args[0], positions)
+            merged = self._safe_merge_positions(positions, inner_positions)
+
+            error = SafeTemplateError(
+                exc.error_type,
+                exc.args[0],
+                [position.position for position in merged],
+            )
+            error._safe_positions = merged
+            return error
 
         if isinstance(exc, TemplateSyntaxError):
             error_type = SafeTemplateError.SYNTAX
@@ -1050,14 +1162,25 @@ class Environment:
             message = "A template rendering error occurred."
 
         if isinstance(exc, TemplateSyntaxError):
-            position = SafeTemplatePosition(
-                self._safe_template_name(exc.name), exc.lineno
+            # A composite loader compiles under a stripped local name; the
+            # context set by the load boundary carries the full logical name.
+            load_name = _safe_load_name.get()
+            name = load_name if load_name is not None else exc.name
+            key = self._safe_syntax_key(name, exc.lineno)
+            position = _SafePosition(
+                SafeTemplatePosition(self._safe_name_for(name), exc.lineno), key
             )
 
-            if not positions or positions[-1] != position:
+            if not positions or positions[-1].key != position.key:
                 positions = (*positions, position)
 
-        return SafeTemplateError(error_type, message, positions)
+        error = SafeTemplateError(
+            error_type,
+            message,
+            [position.position for position in positions],
+        )
+        error._safe_positions = tuple(positions)
+        return error
 
     def handle_exception(self, source: t.Optional[str] = None) -> "te.NoReturn":
         """Exception handling helper.  This is used internally to either raise
@@ -1098,7 +1221,18 @@ class Environment:
 
                 return template
 
-        template = self.loader.load(self, name, self.make_globals(globals))
+        # Composite loaders compile a template under a stripped local name.
+        # Publish the full logical name while loading so a compile-time
+        # syntax error can be reported under the name the caller registered.
+        token = _safe_load_name.set(name)
+        try:
+            template = self.loader.load(self, name, self.make_globals(globals))
+        finally:
+            _safe_load_name.reset(token)
+
+        # Remember the full logical name so safe error reporting can look up
+        # the public identifier the caller registered for it.
+        template._load_name = name
 
         if self.cache is not None:
             self.cache[cache_key] = template
@@ -1355,6 +1489,11 @@ class Template:
     _module: t.Optional["TemplateModule"]
     _debug_info: str
     _uptodate: t.Optional[t.Callable[[], bool]]
+    #: The full logical name this template was loaded under.  Composite
+    #: loaders such as :class:`~jinja2.PrefixLoader` compile templates from
+    #: their local name, so ``name`` may not include the prefix.  Safe error
+    #: reporting looks the public identifier up with this name instead.
+    _load_name: t.Optional[str]
 
     def __new__(
         cls,
@@ -1447,6 +1586,10 @@ class Template:
         t.environment = environment
         t.globals = globals
         t.name = namespace["name"]
+        # The name the loader used to load this template, before any
+        # composite loader stripped a prefix.  This is what safe error
+        # reporting registers in ``safe_template_names``.
+        t._load_name = t.name
         t.filename = namespace["__file__"]
         t.blocks = namespace["blocks"]
 
@@ -1504,7 +1647,6 @@ class Template:
 
         _raise_safe_error(diagnostic)
 
-
     async def render_async(self, *args: t.Any, **kwargs: t.Any) -> str:
         """This works similar to :meth:`render` but returns a coroutine
         that when awaited returns the entire rendered template string.  This
@@ -1541,7 +1683,6 @@ class Template:
             kwargs = {}
 
         _raise_safe_error(diagnostic)
-
 
     def stream(self, *args: t.Any, **kwargs: t.Any) -> "TemplateStream":
         """Works exactly like :meth:`generate` but returns a
@@ -1633,7 +1774,6 @@ class Template:
 
         if diagnostic is not None:
             _raise_safe_error(diagnostic)
-
 
     def new_context(
         self,

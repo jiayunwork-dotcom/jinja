@@ -24,6 +24,11 @@ class SafeTemplateError(Exception):
     UNDEFINED = "undefined"
     OTHER = "other"
 
+    #: Internal identity keys paired with :attr:`positions`, used while the
+    #: error passes through nested loader layers.  This is not part of the
+    #: public, redacted payload and is intentionally not pickled.
+    _safe_positions: t.Optional[t.Tuple[t.Any, ...]]
+
     def __init__(
         self,
         error_type: str,
@@ -33,6 +38,7 @@ class SafeTemplateError(Exception):
         super().__init__(message)
         self.error_type = error_type
         self.positions = list(positions)
+        self._safe_positions = None
 
     @property
     def message(self) -> str:

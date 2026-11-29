@@ -5,15 +5,17 @@ import traceback
 
 import pytest
 
+from jinja2 import ChoiceLoader
 from jinja2 import DictLoader
 from jinja2 import Environment
+from jinja2 import ModuleLoader
+from jinja2 import PrefixLoader
 from jinja2 import SafeTemplateError
 from jinja2 import StrictUndefined
 from jinja2 import TemplateNotFound
 from jinja2 import TemplateSyntaxError
 from jinja2 import UndefinedError
 from jinja2.nativetypes import NativeEnvironment
-
 
 TEMPLATES = {
     "outer": "outer before\n{% include 'inner' %}\nafter\n",
@@ -376,3 +378,364 @@ def test_async_stream_cancellation_keeps_original_semantics(safe_env):
         await stream.aclose()
 
     asyncio.run(main())
+
+
+SAME_SOURCE = {"x": "one\n{{ missing }}\n", "bad": "a\n{% if %}\n"}
+
+
+def test_prefix_loader_reports_full_logical_name():
+    loader = PrefixLoader({"a": DictLoader(SAME_SOURCE), "b": DictLoader(SAME_SOURCE)})
+    env = Environment(
+        loader=loader,
+        undefined=StrictUndefined,
+        safe_error_reporting=True,
+        safe_template_names={
+            "a/x": "A_X",
+            "b/x": "B_X",
+            "a/bad": "A_BAD",
+            "b/bad": "B_BAD",
+        },
+    )
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        env.get_template("a/x").render()
+
+    assert exc_info.value.positions == [("A_X", 2)]
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        env.get_template("b/x").render()
+
+    assert exc_info.value.positions == [("B_X", 2)]
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        env.get_template("a/bad")
+
+    assert exc_info.value.error_type == SafeTemplateError.SYNTAX
+    assert exc_info.value.positions == [("A_BAD", 2)]
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        env.get_template("b/bad")
+
+    assert exc_info.value.error_type == SafeTemplateError.SYNTAX
+    assert exc_info.value.positions == [("B_BAD", 2)]
+
+
+def test_nested_prefix_loaders_keep_each_separator():
+    inner = PrefixLoader({"a": DictLoader(SAME_SOURCE), "b": DictLoader(SAME_SOURCE)})
+    loader = PrefixLoader({"p": inner}, delimiter=":")
+    env = Environment(
+        loader=loader,
+        undefined=StrictUndefined,
+        safe_error_reporting=True,
+        safe_template_names={"p:a/x": "P_A_X", "p:b/x": "P_B_X"},
+    )
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        env.get_template("p:a/x").render()
+
+    assert exc_info.value.positions == [("P_A_X", 2)]
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        env.get_template("p:b/x").render()
+
+    assert exc_info.value.positions == [("P_B_X", 2)]
+
+
+def test_choice_loader_uses_the_matching_branch_name():
+    loader = ChoiceLoader(
+        [
+            DictLoader({"x": "one\n{{ missing }}\n"}),
+            DictLoader({"y": "a\n{% if %}\n"}),
+        ]
+    )
+    env = Environment(
+        loader=loader,
+        undefined=StrictUndefined,
+        safe_error_reporting=True,
+        safe_template_names={"x": "X", "y": "Y"},
+    )
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        env.get_template("x").render()
+
+    assert exc_info.value.positions == [("X", 2)]
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        env.get_template("y")
+
+    assert exc_info.value.positions == [("Y", 2)]
+
+
+def test_unregistered_and_from_string_templates_stay_anonymous():
+    env = Environment(
+        loader=PrefixLoader({"a": DictLoader({"x": "one\n{{ missing }}\n"})}),
+        undefined=StrictUndefined,
+        safe_error_reporting=True,
+        safe_template_names={"a/x": "A_X"},
+    )
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        env.from_string("a\n{{ missing }}\n").render()
+
+    assert exc_info.value.positions == [("<anonymous template>", 2)]
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        env.get_template("a/x").render()
+
+    assert exc_info.value.positions == [("A_X", 2)]
+
+
+def test_module_loader_matches_source_loader_positions(tmp_path):
+    source_loader = PrefixLoader(
+        {"a": DictLoader(SAME_SOURCE), "b": DictLoader(SAME_SOURCE)}
+    )
+    names = {"a/x": "A_X", "b/x": "B_X", "a/bad": "A_BAD", "b/bad": "B_BAD"}
+    Environment(loader=source_loader).compile_templates(tmp_path, zip=None)
+    env = Environment(
+        loader=ModuleLoader(tmp_path),
+        undefined=StrictUndefined,
+        safe_error_reporting=True,
+        safe_template_names=names,
+    )
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        env.get_template("a/x").render()
+
+    assert exc_info.value.positions == [("A_X", 2)]
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        env.get_template("b/x").render()
+
+    assert exc_info.value.positions == [("B_X", 2)]
+
+
+def test_module_loader_reports_same_positions_as_source(tmp_path):
+    names = {"a/outer": "OUTER", "b/inner": "INNER"}
+    loader = PrefixLoader(
+        {
+            "a": DictLoader({"outer": "one\n{% include 'b/inner' %}\n"}),
+            "b": DictLoader({"inner": "x\n{{ missing }}\n"}),
+        }
+    )
+    source_env = Environment(
+        loader=loader,
+        undefined=StrictUndefined,
+        safe_error_reporting=True,
+        safe_template_names=names,
+    )
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        source_env.get_template("a/outer").render()
+
+    assert exc_info.value.positions == [("OUTER", 2), ("INNER", 2)]
+
+    Environment(loader=loader).compile_templates(tmp_path, zip=None)
+    module_env = Environment(
+        loader=ModuleLoader(tmp_path),
+        undefined=StrictUndefined,
+        safe_error_reporting=True,
+        safe_template_names=names,
+    )
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        module_env.get_template("a/outer").render()
+
+    assert exc_info.value.positions == [("OUTER", 2), ("INNER", 2)]
+
+
+def test_shared_source_and_bytecode_cache_keep_their_own_names(tmp_path):
+    from jinja2 import FileSystemBytecodeCache
+
+    shared = DictLoader(SAME_SOURCE)
+    loader = PrefixLoader({"a": shared, "b": shared})
+    names = {"a/x": "A_X", "b/x": "B_X", "a/bad": "A_BAD", "b/bad": "B_BAD"}
+    first = Environment(
+        loader=loader,
+        undefined=StrictUndefined,
+        safe_error_reporting=True,
+        safe_template_names=names,
+        bytecode_cache=FileSystemBytecodeCache(str(tmp_path)),
+    )
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        first.get_template("a/x").render()
+
+    assert exc_info.value.positions == [("A_X", 2)]
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        first.get_template("b/bad")
+
+    assert exc_info.value.positions == [("B_BAD", 2)]
+
+    # A fresh environment reuses the bytecode but maps the names itself.
+    second = Environment(
+        loader=loader,
+        undefined=StrictUndefined,
+        safe_error_reporting=True,
+        safe_template_names={
+            "a/x": "ONE",
+            "b/x": "TWO",
+            "a/bad": "BAD_A",
+            "b/bad": "BAD_B",
+        },
+        bytecode_cache=FileSystemBytecodeCache(str(tmp_path)),
+    )
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        second.get_template("b/x").render()
+
+    assert exc_info.value.positions == [("TWO", 2)]
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        second.get_template("a/bad")
+
+    assert exc_info.value.positions == [("BAD_A", 2)]
+
+
+def test_interleaved_prefix_streams_report_their_own_names():
+    env = Environment(
+        loader=PrefixLoader(
+            {"a": DictLoader(SAME_SOURCE), "b": DictLoader(SAME_SOURCE)}
+        ),
+        undefined=StrictUndefined,
+        enable_async=True,
+        safe_error_reporting=True,
+        safe_template_names={"a/x": "A_X", "b/x": "B_X"},
+    )
+
+    async def main():
+        a = env.get_template("a/x").generate_async()
+        b = env.get_template("b/x").generate_async()
+
+        assert await a.__anext__() == "one\n"
+        assert await b.__anext__() == "one\n"
+
+        with pytest.raises(SafeTemplateError) as a_error:
+            await a.__anext__()
+
+        with pytest.raises(SafeTemplateError) as b_error:
+            await b.__anext__()
+
+        assert a_error.value.positions == [("A_X", 2)]
+        assert b_error.value.positions == [("B_X", 2)]
+
+        await a.aclose()
+        await b.aclose()
+
+    asyncio.run(main())
+
+
+def test_nested_includes_across_prefixes_report_each_name():
+    loader = PrefixLoader(
+        {
+            "a": DictLoader({"outer": "one\n{% include 'b/inner' %}\n"}),
+            "b": DictLoader({"inner": "x\n{{ missing }}\n"}),
+        }
+    )
+    env = Environment(
+        loader=loader,
+        undefined=StrictUndefined,
+        safe_error_reporting=True,
+        safe_template_names={"a/outer": "OUTER", "b/inner": "INNER"},
+    )
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        env.get_template("a/outer").render()
+
+    assert exc_info.value.positions == [("OUTER", 2), ("INNER", 2)]
+
+
+def test_extends_and_import_across_prefixes_report_each_name():
+    loader = PrefixLoader(
+        {
+            "a": DictLoader(
+                {
+                    "child": (
+                        "{% extends 'b/parent' %}\n"
+                        "{% block c %}\n{{ missing }}\n{% endblock %}\n"
+                    ),
+                    "importer": "{% import 'b/mac' as m %}\n{{ m.go() }}\n",
+                }
+            ),
+            "b": DictLoader(
+                {
+                    "parent": "parent one\n{% block c %}x{% endblock %}\n",
+                    "mac": "{% macro go() %}\n{{ missing }}\n{% endmacro %}",
+                }
+            ),
+        }
+    )
+    env = Environment(
+        loader=loader,
+        undefined=StrictUndefined,
+        safe_error_reporting=True,
+        safe_template_names={
+            "a/child": "CHILD",
+            "b/parent": "PARENT",
+            "a/importer": "IMPORTER",
+            "b/mac": "MAC",
+        },
+    )
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        env.get_template("a/child").render()
+
+    assert exc_info.value.positions == [
+        ("CHILD", 1),
+        ("PARENT", 2),
+        ("CHILD", 3),
+    ]
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        env.get_template("a/importer").render()
+
+    assert exc_info.value.positions == [("IMPORTER", 2), ("MAC", 2)]
+
+
+def test_distinct_positions_with_equal_public_name_and_line_are_kept():
+    env = Environment(
+        loader=DictLoader({"o": "{% include 'i' %}", "i": "{{ missing }}"}),
+        undefined=StrictUndefined,
+        safe_error_reporting=True,
+        safe_template_names={"o": "SAME", "i": "SAME"},
+    )
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        env.get_template("o").render()
+
+    assert exc_info.value.positions == [("SAME", 1), ("SAME", 1)]
+
+
+def test_syntax_error_captured_by_several_loaders_is_recorded_once():
+    loader = PrefixLoader({"a": ChoiceLoader([DictLoader({"bad": "a\n{% if %}\n"})])})
+    env = Environment(
+        loader=loader,
+        safe_error_reporting=True,
+        safe_template_names={"a/bad": "BAD"},
+    )
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        env.get_template("a/bad")
+
+    assert exc_info.value.error_type == SafeTemplateError.SYNTAX
+    assert exc_info.value.positions == [("BAD", 2)]
+
+
+def test_nested_syntax_errors_across_prefixes_keep_each_name():
+    loader = PrefixLoader(
+        {
+            "a": DictLoader({"outer": "{% include 'b/bad' %}"}),
+            "b": DictLoader({"bad": "a\n{% if %}\n"}),
+        }
+    )
+    env = Environment(
+        loader=loader,
+        safe_error_reporting=True,
+        safe_template_names={"a/outer": "OUTER", "b/bad": "BAD"},
+    )
+
+    with pytest.raises(SafeTemplateError) as exc_info:
+        env.get_template("a/outer").render()
+
+    assert exc_info.value.error_type == SafeTemplateError.SYNTAX
+    assert exc_info.value.positions == [("OUTER", 1), ("BAD", 2)]
