@@ -33,6 +33,7 @@ from .defaults import NEWLINE_SEQUENCE
 from .defaults import TRIM_BLOCKS
 from .defaults import VARIABLE_END_STRING
 from .defaults import VARIABLE_START_STRING
+from .exceptions import SecurityError
 from .exceptions import TemplateNotFound
 from .exceptions import TemplateRuntimeError
 from .exceptions import TemplatesNotFound
@@ -139,6 +140,26 @@ def _environment_config_check(environment: _env_bound) -> _env_bound:
         "\n",
     }, "'newline_sequence' must be one of '\\n', '\\r\\n', or '\\r'."
     return environment
+
+
+def _validate_filter_name_tuple(names: t.Any, argument: str) -> t.Tuple[str, ...]:
+    """Validate that ``names`` is a tuple of unique non-empty strings.
+
+    This is used for the ``gated_filters`` argument of
+    :class:`~jinja2.sandbox.SandboxedEnvironment` and the ``names``
+    argument of :meth:`Template.with_filter_access`.
+    """
+    if not isinstance(names, tuple):
+        raise ValueError(f"{argument} must be a tuple of filter names.")
+
+    for name in names:
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"{argument} must contain only non-empty strings.")
+
+    if len(set(names)) != len(names):
+        raise ValueError(f"{argument} must not contain duplicate names.")
+
+    return names
 
 
 class Environment:
@@ -268,6 +289,12 @@ class Environment:
     #: have a look at jinja2.sandbox.  This flag alone controls the code
     #: generation by the compiler.
     sandboxed = False
+
+    #: tuple of filter names that may not be called unless the render was
+    #: given access through :meth:`Template.with_filter_access`. Empty by
+    #: default; only the sandboxed environment restricts filters this way.
+    #: The tuple contains unique, non-empty strings.
+    gated_filters: t.Tuple[str, ...] = ()
 
     #: True if the environment is just an overlay
     overlayed = False
@@ -569,6 +596,44 @@ class Environment:
         return self._filter_test_common(
             name, value, args, kwargs, context, eval_ctx, True
         )
+
+    def is_gated_filter(self, name: str) -> bool:
+        """Check whether the filter with this name is gated and requires
+        explicit per-render authorization.
+
+        .. versionadded:: 3.2
+        """
+        return name in self.gated_filters
+
+    def check_filter_access(self, name: str, context: Context) -> None:
+        """Raise a :exc:`SecurityError` if the gated filter ``name`` is
+        not allowed by the active render's authorization stored on
+        ``context``. Non-gated filters are always allowed.
+
+        .. versionadded:: 3.2
+        """
+        if self.is_gated_filter(name) and name not in context.filter_access:
+            raise SecurityError(
+                f"The {name!r} filter is gated and was not authorized for"
+                " this render. Grant access with Template.with_filter_access."
+            )
+
+    def get_gated_filter(
+        self, name: str, func: t.Callable[..., t.Any], context: Context
+    ) -> t.Callable[..., t.Any]:
+        """Return a wrapper around the gated filter ``func`` that checks
+        the active render's authorization before every call. The check
+        runs when the wrapper is invoked, so gated filters in branches
+        that are never executed never raise.
+
+        .. versionadded:: 3.2
+        """
+
+        def gated_wrapper(*args: t.Any, **kwargs: t.Any) -> t.Any:
+            self.check_filter_access(name, context)
+            return func(*args, **kwargs)
+
+        return gated_wrapper
 
     def call_test(
         self,
@@ -1377,6 +1442,7 @@ class Template:
         vars: t.Optional[t.Dict[str, t.Any]] = None,
         shared: bool = False,
         locals: t.Optional[t.Mapping[str, t.Any]] = None,
+        filter_access: t.Tuple[str, ...] = (),
     ) -> Context:
         """Create a new :class:`Context` for this template.  The vars
         provided will be passed to the template.  Per default the globals
@@ -1384,9 +1450,20 @@ class Template:
         is passed as is to the context without adding the globals.
 
         `locals` can be a dict of local variables for internal usage.
+
+        `filter_access` is the tuple of gated filter names authorized for
+        the render that owns this context. It defaults to an empty tuple,
+        so rendering the template directly never authorizes gated filters.
         """
         return new_context(
-            self.environment, self.name, self.blocks, vars, shared, self.globals, locals
+            self.environment,
+            self.name,
+            self.blocks,
+            vars,
+            shared,
+            self.globals,
+            locals,
+            filter_access=filter_access,
         )
 
     def make_module(
@@ -1394,6 +1471,7 @@ class Template:
         vars: t.Optional[t.Dict[str, t.Any]] = None,
         shared: bool = False,
         locals: t.Optional[t.Mapping[str, t.Any]] = None,
+        filter_access: t.Tuple[str, ...] = (),
     ) -> "TemplateModule":
         """This method works like the :attr:`module` attribute when called
         without arguments but it will evaluate the template on every call
@@ -1401,7 +1479,7 @@ class Template:
         a dict which is then used as context.  The arguments are the same
         as for the :meth:`new_context` method.
         """
-        ctx = self.new_context(vars, shared, locals)
+        ctx = self.new_context(vars, shared, locals, filter_access=filter_access)
         return TemplateModule(self, ctx)
 
     async def make_module_async(
@@ -1409,13 +1487,14 @@ class Template:
         vars: t.Optional[t.Dict[str, t.Any]] = None,
         shared: bool = False,
         locals: t.Optional[t.Mapping[str, t.Any]] = None,
+        filter_access: t.Tuple[str, ...] = (),
     ) -> "TemplateModule":
         """As template module creation can invoke template code for
         asynchronous executions this method must be used instead of the
         normal :meth:`make_module` one.  Likewise the module attribute
         becomes unavailable in async mode.
         """
-        ctx = self.new_context(vars, shared, locals)
+        ctx = self.new_context(vars, shared, locals, filter_access=filter_access)
         return TemplateModule(
             self,
             ctx,
@@ -1423,7 +1502,11 @@ class Template:
         )
 
     @internalcode
-    def _get_default_module(self, ctx: t.Optional[Context] = None) -> "TemplateModule":
+    def _get_default_module(
+        self,
+        ctx: t.Optional[Context] = None,
+        filter_access: t.Tuple[str, ...] = (),
+    ) -> "TemplateModule":
         """If a context is passed in, this means that the template was
         imported. Imported templates have access to the current
         template's globals by default, but they can only be accessed via
@@ -1438,6 +1521,19 @@ class Template:
         if self.environment.is_async:
             raise RuntimeError("Module is not available in async mode.")
 
+        # When filters are gated, a module rendered for one render must
+        # never be reused by another render with a different access set.
+        # Bypass the cached module entirely and render with the active
+        # render's authorization.
+        if self.environment.gated_filters:
+            if ctx is not None:
+                keys = ctx.globals_keys - self.globals.keys()
+                vars = {k: ctx.parent[k] for k in keys}
+            else:
+                vars = None
+
+            return self.make_module(vars, filter_access=filter_access)
+
         if ctx is not None:
             keys = ctx.globals_keys - self.globals.keys()
 
@@ -1450,8 +1546,19 @@ class Template:
         return self._module
 
     async def _get_default_module_async(
-        self, ctx: t.Optional[Context] = None
+        self,
+        ctx: t.Optional[Context] = None,
+        filter_access: t.Tuple[str, ...] = (),
     ) -> "TemplateModule":
+        if self.environment.gated_filters:
+            if ctx is not None:
+                keys = ctx.globals_keys - self.globals.keys()
+                vars = {k: ctx.parent[k] for k in keys}
+            else:
+                vars = None
+
+            return await self.make_module_async(vars, filter_access=filter_access)
+
         if ctx is not None:
             keys = ctx.globals_keys - self.globals.keys()
 
@@ -1462,6 +1569,38 @@ class Template:
             self._module = await self.make_module_async()
 
         return self._module
+
+    def with_filter_access(self, names: t.Tuple[str, ...]) -> "FilterAccessTemplate":
+        """Return a separate render object that may call the gated filter
+        ``names``.
+
+        :param names: Tuple of gated filter names this render is allowed
+            to call. May be empty. Each name must be a non-empty string,
+            names must not repeat, and every name must be listed in the
+            environment's ``gated_filters``.
+        :raises ValueError: If the format of ``names`` is invalid or a
+            name is not gated.
+
+        The returned object exposes :meth:`~FilterAccessTemplate.render`,
+        :meth:`~FilterAccessTemplate.generate`,
+        :meth:`~FilterAccessTemplate.render_async` and
+        :meth:`~FilterAccessTemplate.generate_async` with the same
+        arguments as the corresponding :class:`Template` methods. The
+        access set is fixed when this method is called; rendering the
+        original template directly uses an empty access set.
+
+        .. versionadded:: 3.2
+        """
+        names = _validate_filter_name_tuple(names, "names")
+
+        unknown = [name for name in names if name not in self.environment.gated_filters]
+
+        if unknown:
+            raise ValueError(
+                f"Gated filter names not registered with the environment: {unknown!r}."
+            )
+
+        return FilterAccessTemplate(self, names)
 
     @property
     def module(self) -> "TemplateModule":
@@ -1512,6 +1651,116 @@ class Template:
         else:
             name = repr(self.name)
         return f"<{type(self).__name__} {name}>"
+
+
+class FilterAccessTemplate:
+    """An independent render object for a :class:`Template`, bound to a
+    fixed set of gated filter names. Create one with
+    :meth:`Template.with_filter_access`.
+
+    The four render methods accept the same arguments as the matching
+    :class:`Template` methods. Every context created by this object,
+    including contexts for included, inherited and imported templates and
+    macros, carries the same :attr:`filter_access` authorization. Two
+    objects created from the same template keep independent
+    authorizations, so interleaved or streamed renders each only see
+    their own access set.
+
+    .. versionadded:: 3.2
+    """
+
+    def __init__(self, template: "Template", filter_access: t.Tuple[str, ...]) -> None:
+        self._template = template
+        self.filter_access: t.Tuple[str, ...] = filter_access
+
+    def _new_context(self, args: t.Tuple[t.Any, ...], kwargs: t.Dict[str, t.Any]):
+        return self._template.new_context(
+            dict(*args, **kwargs), filter_access=self.filter_access
+        )
+
+    def render(self, *args: t.Any, **kwargs: t.Any) -> str:
+        """Render the template, see :meth:`Template.render`."""
+        if self._template.environment.is_async:
+            import asyncio
+
+            return asyncio.run(self.render_async(*args, **kwargs))
+
+        ctx = self._new_context(args, kwargs)
+
+        try:
+            return self._template.environment.concat(
+                self._template.root_render_func(ctx)  # type: ignore
+            )
+        except Exception:
+            return self._template.environment.handle_exception()
+
+    async def render_async(self, *args: t.Any, **kwargs: t.Any) -> str:
+        """Async render, see :meth:`Template.render_async`."""
+        if not self._template.environment.is_async:
+            raise RuntimeError(
+                "The environment was not created with async mode enabled."
+            )
+
+        ctx = self._new_context(args, kwargs)
+
+        try:
+            return self._template.environment.concat(  # type: ignore
+                [n async for n in self._template.root_render_func(ctx)]  # type: ignore
+            )
+        except Exception:
+            return self._template.environment.handle_exception()
+
+    def generate(self, *args: t.Any, **kwargs: t.Any) -> t.Iterator[str]:
+        """Stream the template, see :meth:`Template.generate`.
+
+        Pieces already yielded before a gated filter is denied remain
+        available; after the :exc:`SecurityError` no further piece is
+        produced.
+        """
+        if self._template.environment.is_async:
+            import asyncio
+
+            async def to_list() -> t.List[str]:
+                return [x async for x in self.generate_async(*args, **kwargs)]
+
+            yield from asyncio.run(to_list())
+            return
+
+        ctx = self._new_context(args, kwargs)
+
+        try:
+            yield from self._template.root_render_func(ctx)
+        except Exception:
+            yield self._template.environment.handle_exception()
+
+    async def generate_async(
+        self, *args: t.Any, **kwargs: t.Any
+    ) -> t.AsyncGenerator[str, object]:
+        """Async streaming render, see :meth:`Template.generate_async`."""
+        if not self._template.environment.is_async:
+            raise RuntimeError(
+                "The environment was not created with async mode enabled."
+            )
+
+        ctx = self._new_context(args, kwargs)
+
+        try:
+            agen = self._template.root_render_func(ctx)  # type: ignore
+            try:
+                async for event in agen:
+                    yield event
+            finally:
+                # we can't use async with aclosing(...) because that's only
+                # in 3.10+
+                await agen.aclose()
+        except Exception:
+            yield self._template.environment.handle_exception()
+
+    def __repr__(self) -> str:
+        return (
+            f"<{type(self).__name__} {self._template.name!r}"
+            f" filter_access={self.filter_access!r}>"
+        )
 
 
 class TemplateModule:

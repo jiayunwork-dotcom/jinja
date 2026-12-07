@@ -1,5 +1,22 @@
 .. currentmodule:: jinja2
 
+Version 3.2.0
+-------------
+
+Unreleased
+
+-   :class:`~jinja2.sandbox.SandboxedEnvironment` takes a
+    ``gated_filters`` argument naming filters that may not be called
+    unless a render is explicitly granted access. Call
+    :meth:`Template.with_filter_access` to get a render object bound to
+    the allowed filter names. Gated filters are never executed while
+    compiling or loading a template, and an unauthorized call raises
+    :exc:`~jinja2.exceptions.SecurityError` only when the call is
+    actually reached. The authorization applies to included, inherited
+    and imported templates and macros, and is part of the bytecode cache
+    checksum.
+
+
 Version 3.1.6
 -------------
 

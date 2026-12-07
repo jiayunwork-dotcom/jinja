@@ -559,9 +559,35 @@ class CodeGenerator(NodeVisitor):
                 "tests",
             ),
         ):
+            gated = dependency == "filters" and self.environment.gated_filters
+
             for name in sorted(names):
                 if name not in id_map:
                     id_map[name] = self.temporary_identifier()
+
+                if gated and name in self.environment.gated_filters:
+                    # Gated filters are looked up directly and then wrapped
+                    # so the authorization is checked against the active
+                    # context every time the filter is actually called.
+                    self.writeline("try:")
+                    self.indent()
+                    self.writeline(
+                        f"{id_map[name]} = environment.get_gated_filter("
+                        f"{name!r}, environment.{dependency}[{name!r}], context)"
+                    )
+                    self.outdent()
+                    self.writeline("except KeyError:")
+                    self.indent()
+                    self.writeline("@internalcode")
+                    self.writeline(f"def {id_map[name]}(*unused):")
+                    self.indent()
+                    self.writeline(
+                        f'raise TemplateRuntimeError("No {dependency[:-1]}'
+                        f' named {name!r} found.")'
+                    )
+                    self.outdent()
+                    self.outdent()
+                    continue
 
                 # add check during runtime that dependencies used inside of executed
                 # blocks are defined, as this step may be skipped during compile time
@@ -1075,7 +1101,8 @@ class CodeGenerator(NodeVisitor):
             self.writeline(
                 f"gen = template.root_render_func("
                 "template.new_context(context.get_all(), True,"
-                f" {self.dump_local_context(frame)}))"
+                f" {self.dump_local_context(frame)},"
+                " filter_access=context.filter_access))"
             )
             self.writeline("try:")
             self.indent()
@@ -1087,12 +1114,16 @@ class CodeGenerator(NodeVisitor):
             )
         elif self.environment.is_async:
             self.writeline(
-                "for event in (await template._get_default_module_async())"
+                "for event in (await template._get_default_module_async("
+                "context, filter_access=context.filter_access))"
                 "._body_stream:"
             )
             loop_body()
         else:
-            self.writeline("yield from template._get_default_module()._body_stream")
+            self.writeline(
+                "yield from template._get_default_module("
+                "context, filter_access=context.filter_access)._body_stream"
+            )
 
         if node.ignore_missing:
             self.outdent()
@@ -1107,10 +1138,14 @@ class CodeGenerator(NodeVisitor):
         if node.with_context:
             f_name = f"make_module{self.choose_async('_async')}"
             self.write(
-                f"{f_name}(context.get_all(), True, {self.dump_local_context(frame)})"
+                f"{f_name}(context.get_all(), True, {self.dump_local_context(frame)},"
+                " filter_access=context.filter_access)"
             )
         else:
-            self.write(f"_get_default_module{self.choose_async('_async')}(context)")
+            self.write(
+                f"_get_default_module{self.choose_async('_async')}("
+                "context, filter_access=context.filter_access)"
+            )
 
     def visit_Import(self, node: nodes.Import, frame: Frame) -> None:
         """Visit regular imports."""

@@ -14,8 +14,10 @@ from string import Formatter
 from markupsafe import EscapeFormatter
 from markupsafe import Markup
 
+from .environment import _validate_filter_name_tuple
 from .environment import Environment
 from .exceptions import SecurityError
+from .nodes import EvalContext
 from .runtime import Context
 from .runtime import Undefined
 
@@ -239,7 +241,19 @@ class SandboxedEnvironment(Environment):
     #: .. versionadded:: 2.6
     intercepted_unops: t.FrozenSet[str] = frozenset()
 
-    def __init__(self, *args: t.Any, **kwargs: t.Any) -> None:
+    def __init__(
+        self,
+        *args: t.Any,
+        gated_filters: t.Optional[t.Tuple[str, ...]] = None,
+        **kwargs: t.Any,
+    ) -> None:
+        # Validate before the environment is set up so an invalid
+        # configuration fails fast with a ValueError. When the argument
+        # is not given, a tuple configured on a subclass is kept.
+        if gated_filters is None:
+            gated_filters = self.gated_filters
+
+        self.gated_filters = _validate_filter_name_tuple(gated_filters, "gated_filters")
         super().__init__(*args, **kwargs)
         self.globals["range"] = safe_range
         self.binop_table = self.default_binop_table.copy()
@@ -399,6 +413,31 @@ class SandboxedEnvironment(Environment):
         if not __self.is_safe_callable(__obj):
             raise SecurityError(f"{__obj!r} is not safely callable")
         return __context.call(__obj, *args, **kwargs)
+
+    def call_filter(
+        self,
+        name: str,
+        value: t.Any,
+        args: t.Optional[t.Sequence[t.Any]] = None,
+        kwargs: t.Optional[t.Mapping[str, t.Any]] = None,
+        context: t.Optional[Context] = None,
+        eval_ctx: t.Optional[EvalContext] = None,
+    ) -> t.Any:
+        """Invoke a filter, enforcing the gated filter policy first.
+
+        This is the path taken when a filter is looked up by name at
+        runtime, for example through ``map("name")`` or another filter
+        that resolves a filter from a string. The direct
+        ``value|filter`` syntax is checked through the compiled code.
+
+        .. versionadded:: 3.2
+        """
+        if context is not None and self.is_gated_filter(name):
+            self.check_filter_access(name, context)
+
+        return super().call_filter(
+            name, value, args, kwargs, context=context, eval_ctx=eval_ctx
+        )
 
 
 class ImmutableSandboxedEnvironment(SandboxedEnvironment):

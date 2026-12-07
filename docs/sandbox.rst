@@ -24,6 +24,54 @@ template using that information. Your code would generate the report
 data and pass it to the user's sandboxed template to render.
 
 
+Gated Filters
+-------------
+
+Some filters can be expensive or sensitive, and a report may only be
+allowed to use them after it has been granted authorization. Name those
+filters with the ``gated_filters`` argument when creating the
+environment. The value is a tuple of unique, non-empty filter names.
+
+.. code-block:: pycon
+
+    >>> from jinja2.sandbox import SandboxedEnvironment
+    >>> env = SandboxedEnvironment(gated_filters=("confidential",))
+    >>> env.filters["confidential"] = lambda value: f"confidential({value})"
+    >>> template = env.from_string("{{ value|confidential }}")
+    >>> template.render(value=42)
+    Traceback (most recent call last):
+      ...
+    SecurityError: The 'confidential' filter is gated and was not ...
+
+A template rendered directly never has access to a gated filter. Call
+:meth:`Template.with_filter_access` with a tuple of the gated names this
+render is allowed to call. It returns a separate render object whose
+``render``, ``generate``, ``render_async`` and ``generate_async`` methods
+take the same arguments as the :class:`~jinja2.Template` methods.
+
+.. code-block:: pycon
+
+    >>> render = template.with_filter_access(("confidential",))
+    >>> render.render(value=42)
+    'confidential(42)'
+
+The access tuple may be empty, but it must contain only names listed in
+``gated_filters``; any other value or a duplicate raises
+:exc:`ValueError`.
+
+The check happens when the gated filter is actually called, so gated
+filters in branches that are never evaluated do not raise. Gated filters
+are never executed while a template is compiled or loaded, even when all
+their arguments are literals. Both the direct ``value|filter`` syntax
+and name-based calls such as ``values|map("filter")`` are enforced.
+Included, inherited and imported templates (including imports
+``without context``) and macros use the authorization of the render that
+reached them. With streaming, pieces produced before an unauthorized
+call remain available and no further pieces are produced afterwards.
+Two render objects created from the same template keep independent
+authorizations, so their streams may be interleaved.
+
+
 Security Considerations
 -----------------------
 
@@ -60,7 +108,7 @@ API
 .. autoclass:: SandboxedEnvironment([options])
     :members: is_safe_attribute, is_safe_callable, default_binop_table,
               default_unop_table, intercepted_binops, intercepted_unops,
-              call_binop, call_unop
+              call_binop, call_unop, gated_filters, call_filter
 
 .. autoclass:: ImmutableSandboxedEnvironment([options])
 
@@ -71,6 +119,10 @@ API
 .. autofunction:: is_internal_attribute
 
 .. autofunction:: modifies_known_mutable
+
+.. autoclass:: jinja2.environment.FilterAccessTemplate
+    :members: render, render_async, generate, generate_async,
+              filter_access
 
 
 Operator Intercepting

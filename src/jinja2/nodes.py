@@ -758,6 +758,12 @@ class _FilterTestCommon(Expr):
         else:
             env_map = eval_ctx.environment.tests
 
+        # Gated filters must never be executed while parsing or compiling
+        # a template, even when every argument is a literal. They are
+        # resolved at render time so the per-render authorization applies.
+        if self._is_filter and self.name in eval_ctx.environment.gated_filters:
+            raise Impossible()
+
         func = env_map.get(self.name)
         pass_arg = _PassArg.from_obj(func)  # type: ignore
 

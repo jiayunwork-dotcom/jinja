@@ -32,7 +32,7 @@ if t.TYPE_CHECKING:
         ) -> None: ...
 
 
-bc_version = 5
+bc_version = 6
 # Magic bytes to identify Jinja bytecode cache files. Contains the
 # Python major and minor version to avoid loading incompatible bytecode
 # if a project upgrades its Python version.
@@ -176,6 +176,21 @@ class BytecodeCache:
         """
         key = self.get_cache_key(name, filename)
         checksum = self.get_source_checksum(source)
+
+        # The set of gated filters changes the generated code and its
+        # runtime security behavior. Fold the sorted names into the
+        # checksum so environments with the same config and source reuse
+        # an entry, but different gated filter sets never share one. An
+        # entry that folded a gated filter's result at compile time can
+        # therefore not be reused by an environment that gates it.
+        gated_filters = getattr(environment, "gated_filters", ())
+
+        if gated_filters:
+            h = sha1(checksum.encode("utf-8"))
+            h.update(b"|gated_filters:")
+            h.update(repr(sorted(gated_filters)).encode("utf-8"))
+            checksum = h.hexdigest()
+
         bucket = Bucket(environment, key, checksum)
         self.load_bytecode(bucket)
         return bucket

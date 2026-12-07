@@ -176,7 +176,7 @@ useful if you want to dig deeper into Jinja or :ref:`develop extensions
         possibility to enhance the error message.
 
 .. autoclass:: Template
-    :members: module, make_module
+    :members: module, make_module, with_filter_access
 
     .. attribute:: globals
 

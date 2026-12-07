@@ -98,6 +98,7 @@ def new_context(
     shared: bool = False,
     globals: t.Optional[t.MutableMapping[str, t.Any]] = None,
     locals: t.Optional[t.Mapping[str, t.Any]] = None,
+    filter_access: t.Tuple[str, ...] = (),
 ) -> "Context":
     """Internal helper for context creation."""
     if vars is None:
@@ -115,7 +116,12 @@ def new_context(
             if value is not missing:
                 parent[key] = value
     return environment.context_class(
-        environment, parent, template_name, blocks, globals=globals
+        environment,
+        parent,
+        template_name,
+        blocks,
+        globals=globals,
+        filter_access=filter_access,
     )
 
 
@@ -169,6 +175,7 @@ class Context:
         name: t.Optional[str],
         blocks: t.Dict[str, t.Callable[["Context"], t.Iterator[str]]],
         globals: t.Optional[t.MutableMapping[str, t.Any]] = None,
+        filter_access: t.Tuple[str, ...] = (),
     ):
         self.parent = parent
         self.vars: t.Dict[str, t.Any] = {}
@@ -177,6 +184,11 @@ class Context:
         self.exported_vars: t.Set[str] = set()
         self.name = name
         self.globals_keys = set() if globals is None else set(globals)
+
+        #: tuple of gated filter names authorized for the render owning
+        #: this context. Every derived context (loops, blocks, includes,
+        #: imports, macros) inherits the same authorization.
+        self.filter_access: t.Tuple[str, ...] = filter_access
 
         # create the initial mapping of blocks.  Whenever template inheritance
         # takes place the runtime will update this mapping with the new blocks
@@ -313,7 +325,14 @@ class Context:
         template that is independent.
         """
         context = new_context(
-            self.environment, self.name, {}, self.get_all(), True, None, locals
+            self.environment,
+            self.name,
+            {},
+            self.get_all(),
+            True,
+            None,
+            locals,
+            filter_access=self.filter_access,
         )
         context.eval_ctx = self.eval_ctx
         context.blocks.update((k, list(v)) for k, v in self.blocks.items())
