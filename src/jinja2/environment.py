@@ -2,6 +2,8 @@
 options.
 """
 
+import contextvars
+import contextlib
 import os
 import typing
 import typing as t
@@ -42,6 +44,7 @@ from .exceptions import UndefinedError
 from .lexer import get_lexer
 from .lexer import Lexer
 from .lexer import TokenStream
+from .loaders import _TemplateOrigin
 from .nodes import EvalContext
 from .parser import Parser
 from .runtime import Context
@@ -63,6 +66,18 @@ if t.TYPE_CHECKING:
     from .loaders import BaseLoader
 
 _env_bound = t.TypeVar("_env_bound", bound="Environment")
+
+#: Origin recorded for a name lookup that did not resolve to a template.
+#: A later lookup that does resolve means the cached module is stale.
+_missing_origin: t.Any = object()
+
+#: Stacks of lookup recorders for in-progress module initializations.
+#: Using a context variable keeps separate renders, threads and async
+#: tasks isolated, while nested module initializations share the outer
+#: recorder through the stack.
+_template_init_stack: "contextvars.ContextVar[t.List[t.List[t.Tuple[str, t.Any]]]]" = (
+    contextvars.ContextVar("_jinja2_template_init_stack", default=[])
+)
 
 
 # for direct template usage we have up to ten living environments
@@ -384,6 +399,11 @@ class Environment:
         self.cache = create_cache(cache_size)
         self.bytecode_cache = bytecode_cache
         self.auto_reload = auto_reload
+
+        # Bumped every time a cached template module is replaced because
+        # auto reloading detected a change. A module initialization that
+        # was started before the bump can no longer populate the cache.
+        self._module_generation = 0
 
         # configurable policies
         self.policies = DEFAULT_POLICIES.copy()
@@ -1018,6 +1038,36 @@ class Environment:
         """
         return template
 
+    @contextlib.contextmanager
+    def _record_template_lookups(
+        self, record: t.List[t.Tuple[str, t.Any]]
+    ) -> t.Iterator[None]:
+        """Record every template name lookup performed while a template
+        module is being initialized, including lookups that did not find
+        a template. The collected ``(name, origin)`` pairs become the
+        dependencies of the resulting module.
+        """
+        stack = _template_init_stack.get()
+        token = _template_init_stack.set(stack + [record])
+        try:
+            yield
+        finally:
+            _template_init_stack.reset(token)
+
+    def _record_lookup(self, name: str, origin: t.Any) -> None:
+        for record in _template_init_stack.get():
+            record.append((name, origin))
+
+    def _get_template_origin(
+        self, name: str
+    ) -> t.Optional[_TemplateOrigin]:
+        """Return the current origin of ``name`` according to the
+        loader. Returns ``None`` if the loader cannot provide origin
+        information, in which case the legacy up-to-date check is used.
+        """
+        assert self.loader is not None
+        return self.loader.get_template_origin(self, name)
+
     @internalcode
     def _load_template(
         self, name: str, globals: t.Optional[t.MutableMapping[str, t.Any]]
@@ -1025,19 +1075,44 @@ class Environment:
         if self.loader is None:
             raise TypeError("no loader for this environment specified")
         cache_key = (weakref.ref(self.loader), name)
+
+        # Filesystem based loaders can re-resolve the name on every
+        # lookup. Comparing origins detects a newly winning override, a
+        # removed file and content changes that kept the same mtime.
+        # Other loaders return no origin and fall back to the
+        # template's up-to-date check.
+        origin: t.Any = None
+
+        if self.auto_reload:
+            try:
+                origin = self._get_template_origin(name)
+            except TemplateNotFound:
+                origin = _missing_origin
+            self._record_lookup(name, origin)
+
         if self.cache is not None:
             template = self.cache.get(cache_key)
-            if template is not None and (
-                not self.auto_reload or template.is_up_to_date
-            ):
-                # template.globals is a ChainMap, modifying it will only
-                # affect the template, not the environment globals.
-                if globals:
-                    template.globals.update(globals)
+            if template is not None:
+                if not self.auto_reload:
+                    current = True
+                elif origin is None:
+                    current = template.is_up_to_date
+                else:
+                    current = (
+                        origin is not _missing_origin
+                        and template._origin == origin
+                    )
 
-                return template
+                if current:
+                    # template.globals is a ChainMap, modifying it will only
+                    # affect the template, not the environment globals.
+                    if globals:
+                        template.globals.update(globals)
+
+                    return template
 
         template = self.loader.load(self, name, self.make_globals(globals))
+        template._origin = origin if origin is not _missing_origin else None
 
         if self.cache is not None:
             self.cache[cache_key] = template
@@ -1228,6 +1303,8 @@ class Template:
     _module: t.Optional["TemplateModule"]
     _debug_info: str
     _uptodate: t.Optional[t.Callable[[], bool]]
+    #: Resolved source identity from the loader, used for auto reloading.
+    _origin: t.Optional[_TemplateOrigin]
 
     def __new__(
         cls,
@@ -1330,6 +1407,9 @@ class Template:
         # debug and loader helpers
         t._debug_info = namespace["debug_info"]
         t._uptodate = None
+
+        # auto reload bookkeeping
+        t._origin = None
 
         # store the reference
         namespace["environment"] = environment
@@ -1480,7 +1560,7 @@ class Template:
         as for the :meth:`new_context` method.
         """
         ctx = self.new_context(vars, shared, locals, filter_access=filter_access)
-        return TemplateModule(self, ctx)
+        return self._make_module(ctx)
 
     async def make_module_async(
         self,
@@ -1495,11 +1575,90 @@ class Template:
         becomes unavailable in async mode.
         """
         ctx = self.new_context(vars, shared, locals, filter_access=filter_access)
-        return TemplateModule(
-            self,
-            ctx,
-            [x async for x in self.root_render_func(ctx)],  # type: ignore
-        )
+        record: t.List[t.Tuple[str, t.Any]] = []
+        stack = _template_init_stack.get()
+        token = _template_init_stack.set(stack + [record])
+        try:
+            module = TemplateModule(
+                self,
+                ctx,
+                [x async for x in self.root_render_func(ctx)],  # type: ignore
+            )
+        finally:
+            _template_init_stack.reset(token)
+        self._finish_module(module, record)
+        return module
+
+    def _make_module(self, ctx: Context) -> "TemplateModule":
+        """Create a module while recording every template name lookup
+        its initialization performs.
+        """
+        record: t.List[t.Tuple[str, t.Any]] = []
+        with self.environment._record_template_lookups(record):
+            module = TemplateModule(self, ctx)
+        self._finish_module(module, record)
+        return module
+
+    def _finish_module(
+        self,
+        module: "TemplateModule",
+        record: t.Optional[t.List[t.Tuple[str, t.Any]]] = None,
+    ) -> None:
+        """Attach the recorded initialization dependencies to a freshly
+        built module and stamp it with the current environment
+        generation. :meth:`_store_default_module` reassigns the stamp
+        when the module becomes the cached default module.
+        """
+        module._template = self
+        module._dependencies = record if record is not None else []
+        module._generation = self.environment._module_generation
+
+    def _is_default_module_current(self, module: "TemplateModule") -> bool:
+        """Check whether a cached default module still represents the
+        current templates.
+
+        Every name lookup recorded while the module was initialized is
+        re-resolved. A different origin (another selected file, a file
+        that now exists or content that changed, even with the same
+        mtime) invalidates the module. A loader without origin support
+        keeps the module as long as its templates' own up-to-date checks
+        pass. The module is also stale if the environment replaced a
+        module after this one started initializing, which discards a
+        suspended initialization that finishes late.
+        """
+        env = self.environment
+
+        if not env.auto_reload:
+            return True
+
+        if module._generation != env._module_generation:
+            return False
+
+        for name, old_origin in module._dependencies:
+            try:
+                new_origin = env._get_template_origin(name)
+            except TemplateNotFound:
+                new_origin = _missing_origin
+
+            if old_origin is None:
+                # The loader could not provide an origin during
+                # initialization. If it can provide one now, a
+                # filesystem based loader has since taken over the
+                # lookup and the module is stale. Otherwise rely on the
+                # cached template's own up-to-date check.
+                if new_origin is not None:
+                    return False
+
+                if env.cache is not None:
+                    cached = env.cache.get((weakref.ref(env.loader), name))
+                    if cached is not None and not cached.is_up_to_date:
+                        return False
+                continue
+
+            if old_origin != new_origin:
+                return False
+
+        return True
 
     @internalcode
     def _get_default_module(
@@ -1540,10 +1699,34 @@ class Template:
             if keys:
                 return self.make_module({k: ctx.parent[k] for k in keys})
 
-        if self._module is None:
-            self._module = self.make_module()
+        if self._module is not None and self._is_default_module_current(self._module):
+            return self._module
 
-        return self._module
+        start_generation = self.environment._module_generation
+        module = self.make_module()
+        self._store_default_module(module, start_generation)
+        return module
+
+    def _store_default_module(
+        self, module: "TemplateModule", start_generation: int
+    ) -> None:
+        """Cache a freshly initialized module.
+
+        If the environment generation advanced while the module was
+        initializing (another render already replaced the cached module,
+        or this initialization was suspended and finished late), the
+        module is discarded so later renders keep the newer module.
+        """
+        if not self.environment.auto_reload:
+            self._module = module
+            return
+
+        if start_generation != self.environment._module_generation:
+            return
+
+        self.environment._module_generation += 1
+        module._generation = self.environment._module_generation
+        self._module = module
 
     async def _get_default_module_async(
         self,
@@ -1565,10 +1748,13 @@ class Template:
             if keys:
                 return await self.make_module_async({k: ctx.parent[k] for k in keys})
 
-        if self._module is None:
-            self._module = await self.make_module_async()
+        if self._module is not None and self._is_default_module_current(self._module):
+            return self._module
 
-        return self._module
+        start_generation = self.environment._module_generation
+        module = await self.make_module_async()
+        self._store_default_module(module, start_generation)
+        return module
 
     def with_filter_access(self, names: t.Tuple[str, ...]) -> "FilterAccessTemplate":
         """Return a separate render object that may call the gated filter
@@ -1788,6 +1974,11 @@ class TemplateModule:
         self._body_stream = body_stream
         self.__dict__.update(context.get_exported())
         self.__name__ = template.name
+
+        #: Filled in by :meth:`Template._finish_module`.
+        self._template: "Template" = template
+        self._dependencies: t.List[t.Tuple[str, t.Any]] = []
+        self._generation: int = context.environment._module_generation
 
     def __html__(self) -> Markup:
         return Markup(concat(self._body_stream))

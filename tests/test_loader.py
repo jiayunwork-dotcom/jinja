@@ -157,6 +157,156 @@ class TestFileSystemLoader:
         tmpl3 = env.get_template("test.html")
         assert tmpl1 is not tmpl3
 
+    def test_origin_reloads_on_same_mtime_content_change(self, tmp_path):
+        """Content changes are detected even when the modification time
+        is preserved.
+        """
+        template = tmp_path / "t.html"
+        template.write_text("one")
+
+        env = Environment(loader=loaders.FileSystemLoader(tmp_path))
+        tmpl = env.get_template("t.html")
+        assert tmpl.render() == "one"
+
+        mtime = template.stat().st_mtime
+        template.write_text("two")
+        os.utime(template, (mtime, mtime))
+        assert template.stat().st_mtime == mtime
+
+        reloaded = env.get_template("t.html")
+        assert reloaded is not tmpl
+        assert reloaded.render() == "two"
+
+    def test_origin_prefers_newly_added_override(self, tmp_path):
+        """A higher priority file appearing later wins over the cached
+        fallback template.
+        """
+        fallback = tmp_path / "fallback"
+        override = tmp_path / "override"
+        fallback.mkdir()
+        override.mkdir()
+        (fallback / "t.html").write_text("fallback")
+
+        loader = loaders.FileSystemLoader([override, fallback])
+        env = Environment(loader=loader)
+
+        assert env.get_template("t.html").render() == "fallback"
+
+        (override / "t.html").write_text("override")
+        assert env.get_template("t.html").render() == "override"
+
+    def test_origin_falls_back_after_override_removed(self, tmp_path):
+        """Deleting the selected file makes the lookup fall back to a
+        lower priority template.
+        """
+        fallback = tmp_path / "fallback"
+        override = tmp_path / "override"
+        fallback.mkdir()
+        override.mkdir()
+        (fallback / "t.html").write_text("fallback")
+        (override / "t.html").write_text("override")
+
+        loader = loaders.FileSystemLoader([override, fallback])
+        env = Environment(loader=loader)
+
+        assert env.get_template("t.html").render() == "override"
+        os.remove(override / "t.html")
+        assert env.get_template("t.html").render() == "fallback"
+
+    def test_origin_missing_still_raises(self, tmp_path):
+        env = Environment(loader=loaders.FileSystemLoader(tmp_path))
+        with pytest.raises(TemplateNotFound):
+            env.get_template("missing.html")
+
+    def test_origin_disabled_without_auto_reload(self, tmp_path):
+        template = tmp_path / "t.html"
+        template.write_text("one")
+        env = Environment(
+            loader=loaders.FileSystemLoader(tmp_path), auto_reload=False
+        )
+        tmpl = env.get_template("t.html")
+
+        mtime = template.stat().st_mtime
+        template.write_text("two")
+        os.utime(template, (mtime, mtime))
+
+        assert env.get_template("t.html") is tmpl
+        assert env.get_template("t.html").render() == "one"
+
+    def test_origin_choice_loader_reselection(self, tmp_path):
+        first = tmp_path / "first"
+        second = tmp_path / "second"
+        first.mkdir()
+        second.mkdir()
+        (second / "t.html").write_text("second")
+
+        env = Environment(
+            loader=loaders.ChoiceLoader(
+                [
+                    loaders.FileSystemLoader(first),
+                    loaders.FileSystemLoader(second),
+                ]
+            )
+        )
+        assert env.get_template("t.html").render() == "second"
+
+        (first / "t.html").write_text("first")
+        assert env.get_template("t.html").render() == "first"
+
+        os.remove(first / "t.html")
+        assert env.get_template("t.html").render() == "second"
+
+    def test_origin_prefix_loader_reselection(self, tmp_path):
+        a = tmp_path / "a"
+        b = tmp_path / "b"
+        a.mkdir()
+        b.mkdir()
+        (a / "t.html").write_text("old")
+
+        env = Environment(
+            loader=loaders.PrefixLoader(
+                {"a": loaders.FileSystemLoader(a), "b": loaders.FileSystemLoader(b)}
+            )
+        )
+        assert env.get_template("a/t.html").render() == "old"
+
+        target = a / "t.html"
+        mtime = target.stat().st_mtime
+        target.write_text("new")
+        os.utime(target, (mtime, mtime))
+
+        assert env.get_template("a/t.html").render() == "new"
+
+    def test_origin_unsupported_loader_uses_legacy_check(self):
+        """A loader without origin support keeps working through the
+        template's up-to-date callable.
+        """
+        changed = False
+
+        class TestLoader(loaders.BaseLoader):
+            def get_source(self, environment, template):
+                return "foo", None, lambda: not changed
+
+        env = Environment(loader=TestLoader())
+        tmpl = env.get_template("template")
+        assert tmpl is env.get_template("template")
+        changed = True
+        assert tmpl is not env.get_template("template")
+
+    def test_origin_choice_loader_mixes_supported_and_other_loaders(self):
+        """A ChoiceLoader containing a non-filesystem loader still
+        resolves names and falls back to the legacy check.
+        """
+        mapping = {"t.html": "dict"}
+        env = Environment(
+            loader=loaders.ChoiceLoader(
+                [loaders.DictLoader(mapping), loaders.FileSystemLoader("/nonexistent")]
+            )
+        )
+        assert env.get_template("t.html").render() == "dict"
+        mapping["t.html"] = "dict2"
+        assert env.get_template("t.html").render() == "dict2"
+
     @pytest.mark.parametrize(
         ("encoding", "expect"),
         [

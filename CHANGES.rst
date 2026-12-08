@@ -5,6 +5,28 @@ Version 3.2.0
 
 Unreleased
 
+-   Auto reloading works for filesystem based loaders
+    (:class:`~jinja2.FileSystemLoader`, :class:`~jinja2.ChoiceLoader` and
+    :class:`~jinja2.PrefixLoader`). A template name is re-resolved on
+    every lookup, so a higher priority file that appears or disappears
+    changes which file is selected. Content changes are detected even
+    when the file modification time stays the same. Other loaders keep
+    their previous ``uptodate`` behavior, and disabling
+    ``auto_reload`` disables all of this.
+-   Context-free ``{% import %}``, ``{% from ... import %}`` and
+    ``{% include ... without context %}`` track every template name
+    lookup used while their module initializes. On the next use, the
+    module is rebuilt when any of those templates changes source or
+    selection, including a previously missing candidate that now
+    resolves. Changes to files that were not selected, or referenced
+    only by branches that did not execute, keep reusing the module and
+    do not run its initialization again. Applies to sync and async
+    rendering, including the sandboxed environment.
+-   A module initialization suspended in a function registered in
+    :attr:`~jinja2.Environment.globals` can no longer leave a stale
+    module behind. A later render that picks up changed dependencies
+    installs the fresh module, and an initialization that finishes after
+    that is discarded instead of overwriting it.
 -   :class:`~jinja2.sandbox.SandboxedEnvironment` takes a
     ``gated_filters`` argument naming filters that may not be called
     unless a render is explicitly granted access. Call

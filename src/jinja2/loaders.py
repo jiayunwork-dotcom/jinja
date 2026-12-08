@@ -2,6 +2,7 @@
 sources.
 """
 
+import dataclasses
 import importlib.util
 import os
 import posixpath
@@ -20,6 +21,25 @@ from .utils import internalcode
 if t.TYPE_CHECKING:
     from .environment import Environment
     from .environment import Template
+
+
+@dataclasses.dataclass(frozen=True)
+class _TemplateOrigin:
+    """Source information for a template selected by a filesystem based
+    loader.
+
+    The loader keeps the resolved path of the file that was selected so
+    that a later lookup can detect that a different file now wins the
+    search, even if the previously selected file did not change. The
+    digest notices content changes that did not change the file's
+    modification time, and the modification time notices a plain touch.
+    Two origins compare equal only when the same file has the same
+    content and modification time.
+    """
+
+    filename: str
+    digest: bytes
+    mtime: float
 
 
 def split_template_path(template: str) -> t.List[str]:
@@ -103,6 +123,21 @@ class BaseLoader:
         it should raise a :exc:`TypeError` which is the default behavior.
         """
         raise TypeError("this loader cannot iterate over all templates")
+
+    def get_template_origin(
+        self, environment: "Environment", template: str
+    ) -> t.Optional[_TemplateOrigin]:
+        """Return the current :class:`_TemplateOrigin` for ``template``
+        without compiling it, or ``None`` if the loader cannot provide
+        that information.
+
+        Loaders that resolve a name to a file override this so the
+        environment can re-run the name lookup while auto reloading.
+        Comparing the returned origin with the origin of a cached
+        template detects that another file now wins the lookup, such as
+        a newly added override or a deleted file.
+        """
+        return None
 
     @internalcode
     def load(
@@ -191,9 +226,10 @@ class FileSystemLoader(BaseLoader):
         self.encoding = encoding
         self.followlinks = followlinks
 
-    def get_source(
-        self, environment: "Environment", template: str
-    ) -> t.Tuple[str, str, t.Callable[[], bool]]:
+    def _get_filename(self, template: str) -> str:
+        """Resolve ``template`` to the first existing file in the search
+        paths, following the same order as :meth:`get_source`.
+        """
         pieces = split_template_path(template)
 
         for searchpath in self.searchpath:
@@ -211,19 +247,44 @@ class FileSystemLoader(BaseLoader):
                 f"{template!r} not found in search {plural}: {paths_str}",
             )
 
-        with open(filename, encoding=self.encoding) as f:
-            contents = f.read()
+        # Use normpath to convert Windows altsep to sep.
+        return os.path.normpath(filename)
+
+    def get_source(
+        self, environment: "Environment", template: str
+    ) -> t.Tuple[str, str, t.Callable[[], bool]]:
+        filename = self._get_filename(template)
+
+        with open(filename, "rb") as f:
+            raw = f.read()
 
         mtime = os.path.getmtime(filename)
+        digest = sha1(raw).digest()
 
         def uptodate() -> bool:
             try:
-                return os.path.getmtime(filename) == mtime
+                # The modification time is the cheap check. If it did not
+                # change, compare the content digest as well so a rewrite
+                # that preserved the timestamp is still detected.
+                if os.path.getmtime(filename) != mtime:
+                    return False
+
+                with open(filename, "rb") as f:
+                    return sha1(f.read()).digest() == digest
             except OSError:
                 return False
 
-        # Use normpath to convert Windows altsep to sep.
-        return contents, os.path.normpath(filename), uptodate
+        return raw.decode(self.encoding), filename, uptodate
+
+    def get_template_origin(
+        self, environment: "Environment", template: str
+    ) -> _TemplateOrigin:
+        filename = self._get_filename(template)
+
+        with open(filename, "rb") as f:
+            digest = sha1(f.read()).digest()
+
+        return _TemplateOrigin(filename, digest, os.path.getmtime(filename))
 
     def list_templates(self) -> t.List[str]:
         found = set()
@@ -542,6 +603,17 @@ class PrefixLoader(BaseLoader):
             # (the one that includes the prefix)
             raise TemplateNotFound(template) from e
 
+    def get_template_origin(
+        self, environment: "Environment", template: str
+    ) -> t.Optional[_TemplateOrigin]:
+        loader, name = self.get_loader(template)
+        try:
+            return loader.get_template_origin(environment, name)
+        except TemplateNotFound as e:
+            # re-raise the exception with the correct filename here.
+            # (the one that includes the prefix)
+            raise TemplateNotFound(template) from e
+
     @internalcode
     def load(
         self,
@@ -590,6 +662,33 @@ class ChoiceLoader(BaseLoader):
                 return loader.get_source(environment, template)
             except TemplateNotFound:
                 pass
+        raise TemplateNotFound(template)
+
+    def get_template_origin(
+        self, environment: "Environment", template: str
+    ) -> t.Optional[_TemplateOrigin]:
+        unsupported = False
+
+        for loader in self.loaders:
+            try:
+                origin = loader.get_template_origin(environment, template)
+            except TemplateNotFound:
+                continue
+
+            # A loader that cannot provide an origin is skipped so that a
+            # later filesystem based loader gets the chance to resolve the
+            # name, matching the order of ``get_source``. If no loader
+            # supports origins, the environment falls back to the legacy
+            # up-to-date check.
+            if origin is None:
+                unsupported = True
+                continue
+
+            return origin
+
+        if unsupported:
+            return None
+
         raise TemplateNotFound(template)
 
     @internalcode
